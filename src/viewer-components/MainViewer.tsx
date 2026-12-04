@@ -752,6 +752,8 @@ export function MainViewer () {
                 : selectedIfcClasses
             const [normalization] = normalizationDropdown.value && normalizationDropdown.value.length > 0 ? normalizationDropdown.value : ['None'] //read the value of normalization by button (single choice)
             const [normalizationThenBy] = normalizationThenByDropdown.value && normalizationThenByDropdown.value.length > 0 ? normalizationThenByDropdown.value : ['None'] //read the value of normalization by button (single choice)
+            const [normalizationOperatorOne] = normalizationFormula_OperatorOne.icon == 'mdi:divide' ? ['Divide'] :  ['Multiply']
+            const [normalizationOperatorTwo] = normalizationFormula_OperatorTwo.icon == 'mdi:divide' ? ['Divide'] : ['Multiply']
             const [colorscale] = colorScaleDropdown.value ? colorScaleDropdown.value : 'gnylrd'
             const rangeMin = rangeInputMin.value
             const rangeMax = rangeInputMax.value
@@ -1018,7 +1020,6 @@ export function MainViewer () {
                         const propertyNameThenBy = normalizationThenByPropertyName.value as string
                         const propertyChoice = normalizationPropertyChoiceButton.label as string
                         const propertyChoiceThenBy = normalizationThenByPropertyChoiceButton.label as string
-                        console.log(pSetNameThenBy, propertyNameThenBy)
                         const itemsData = elementIds.size === 0 ? null : await fragments.getData({[model]: elementIds}, {
                             attributesDefault: true,
                             relations: {
@@ -1163,7 +1164,7 @@ export function MainViewer () {
                         const item = [modelItemsById[Number(elemId)]]
                         if (!item[0]) continue //checks if the item exists
                         let normalizationValue: number | undefined
-                        let normalizationThenByValue: number | undefined
+                        let normalizationThenByValue: number | undefined = 1
                         if (normalizationThenBy == 'Property'){
                             normalizationThenByValue = propertyNormalizationThenByByItemId.get(Number(elemId))
                         } else if (normalizationThenBy == 'Attribute'){
@@ -1182,13 +1183,25 @@ export function MainViewer () {
                         } else if (normalization == 'Number'){
                             normalizationValue = numberNormalizationByItemId.get(Number(elemId))
                         }
-                        if (!normalizationThenBy || normalizationThenBy == 'None') normalizationThenByValue = 1
-                        const finalNormalizationValue = (normalizationValue && normalizationThenByValue) ? (normalizationValue * normalizationThenByValue) : undefined //invert the value to use it for normalization
+
+                        let finalNormalizedResourceCost = null
+                        let finalNormalizationResourceValue = null
+                        if (normalizationOperatorOne == 'Divide' && normalizationOperatorTwo == 'Divide'){
+                            finalNormalizedResourceCost = (normalizationValue && normalizationThenByValue) ? resourceCost / normalizationValue / normalizationThenByValue : null
+                            finalNormalizationResourceValue = (normalizationValue && normalizationThenByValue) ? normalizationValue * normalizationThenByValue : null
+                        } else if (normalizationOperatorOne == 'Divide' && normalizationOperatorTwo == 'Multiply'){
+                            finalNormalizedResourceCost = (normalizationValue && normalizationThenByValue) ? resourceCost / normalizationValue * normalizationThenByValue : null
+                            finalNormalizationResourceValue = (normalizationValue && normalizationThenByValue) ? normalizationValue / normalizationThenByValue : null
+                        } else if (normalizationOperatorOne == 'Multiply' && normalizationOperatorTwo == 'Divide'){
+                            finalNormalizedResourceCost = (normalizationValue && normalizationThenByValue) ? resourceCost * normalizationValue / normalizationThenByValue : null
+                            finalNormalizationResourceValue = (normalizationValue && normalizationThenByValue) ? normalizationThenByValue / normalizationValue : null
+                        } else if (normalizationOperatorOne == 'Multiply' && normalizationOperatorTwo == 'Multiply'){
+                            finalNormalizedResourceCost = (normalizationValue && normalizationThenByValue) ? resourceCost * normalizationValue * normalizationThenByValue : null
+                            finalNormalizationResourceValue = (normalizationValue && normalizationThenByValue) ? 1/(normalizationValue * normalizationThenByValue) : null
+                        }
+
+                        const analysisResourceCost = normalization === 'None' ? resourceCost : finalNormalizedResourceCost
                         
-                        const normalizedResourceCost = finalNormalizationValue === undefined
-                            ? null
-                            : resourceCost / finalNormalizationValue
-                        const analysisResourceCost = normalization === 'None' ? resourceCost : normalizedResourceCost
                         if (removeNulls && analysisResourceCost === null) {
                             delete elem_resources_Map[Number(elemId)]
                             delete elem_costCount_Map[Number(elemId)]
@@ -1196,9 +1209,9 @@ export function MainViewer () {
                             continue
                         }
 
-                        const normalizationQuantityLabel = finalNormalizationValue ? `${formatNumber(finalNormalizationValue)}` : 'nd'
+                        const normalizationQuantityLabel = finalNormalizationResourceValue ? `${formatNumber(finalNormalizationResourceValue)}` : 'nd'
                         elem_normalizationQuantity_Map[Number(elemId)] = {
-                            value: finalNormalizationValue,
+                            value: finalNormalizationResourceValue ?? undefined,
                             label: normalizeResourceCost ? normalizationQuantityLabel : 'nd'
                         }
                         elem_resourcesColor_Map[Number(elemId)] = analysisResourceCost
@@ -1256,7 +1269,6 @@ export function MainViewer () {
                         ResourceCostRange?: string,
                         ResourceUnitCost: string,
                         ElementQuantity: string,
-                        NormalizationQuantity: string,
                         NormalizedCost: string,
                         NormalizedValue: string,
                     }
@@ -1274,14 +1286,13 @@ export function MainViewer () {
                             NormalizedValue: '',
                             ResourceUnitCost: '',
                             ElementQuantity: '',
-                            NormalizationQuantity: '',
                             NormalizedCost: '',
                         }
                     }]
                     dynamicResourceTable.data = [] //initialize the table and some settings
                     dynamicResourceTable.preserveStructureOnFilter = true
                     dynamicResourceTable.style.borderRadius = "var(--bim-text-input--bdrs, var(--bim-ui_size-4xs))"
-                    const resourceNormalizationHiddenColumns: (keyof dynamicResourceTableData)[] = normalizeResourceCost ? [] : ['NormalizationQuantity','NormalizedCost']
+                    const resourceNormalizationHiddenColumns: (keyof dynamicResourceTableData)[] = normalizeResourceCost ? [] : ['NormalizedCost']
                     dynamicResourceTable.hiddenColumns = ['Model','ItemId', 'GlobalId', ...resourceNormalizationHiddenColumns]
                     currentVisibleColumnsResourceDropdown = normalizeResourceCost ? visibleColumnsResourceDropdown_classicGroups_withNormalization : visibleColumnsResourceDropdown_classicGroups
                     //create the table:
@@ -1324,7 +1335,6 @@ export function MainViewer () {
                             countResources += 1
                             const resourceRowCost = Math.round((Number(resourceDetails.resourceUnitCost.split(' ')[0])*Number(resourceDetails.elemQuantity.split(' ')[0]))*100)/100
                             const normalizationValue = model_normalizationQuantity_Map[elem.elemModel]?.[elem.elemId]?.value
-                            const normalizationQuantity = model_normalizationQuantity_Map[elem.elemModel]?.[elem.elemId]?.label ?? 'nd'
                             totalResourceCost += resourceRowCost
                             totalResourceCurrency = elem.currency
                             dynamicResourceTable.data.push({
@@ -1341,7 +1351,6 @@ export function MainViewer () {
                                     ResourceCostRange: elemColor ? getColorRangeKeyByColorValue(elemColor) : 'nd', //null costs have no color range
                                     ResourceUnitCost: resourceDetails.resourceUnitCost,
                                     ElementQuantity: resourceDetails.elemQuantity,
-                                    NormalizationQuantity: normalizeResourceCost ? normalizationQuantity : 'nd',
                                     NormalizedCost: normalizeResourceCost ? `${normalizationValue?formatNumber_Cost(resourceRowCost/normalizationValue):'nd'} ${elem.currency}` : 'nd',
                                     NormalizedValue: '',
                                 }
@@ -1714,7 +1723,7 @@ export function MainViewer () {
                                         dynamicResourceTable.columns = ['ElementIfcClass','ElementName']
                                         normalizeResourceCost ?
                                             dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
-                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizationQuantity','NormalizedCost']
+                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
                                         normalizeResourceCost ? setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups_withNormalization) : setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups)
                                         dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value
                                     }} id="resource_groupby_ifcclass" label="IFC Class" style="max-width:fit-content"></bim-button>
@@ -1731,7 +1740,7 @@ export function MainViewer () {
                                         dynamicResourceTable.columns = ['ElementName']
                                         normalizeResourceCost ?
                                             dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
-                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizationQuantity','NormalizedCost']
+                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
                                         normalizeResourceCost ? setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups_withNormalization) : setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups)
                                         dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value
                                     }} id="resource_groupby_elementName"  label="ElementName" style="max-width:fit-content; background-color:var(--background-200)"></bim-button>
@@ -1748,7 +1757,7 @@ export function MainViewer () {
                                         dynamicResourceTable.columns = ['ElementName']
                                         normalizeResourceCost ?
                                             dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
-                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizationQuantity','NormalizedCost']
+                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
                                         normalizeResourceCost ? setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups_withNormalization) : setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups)
                                         dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value
                                     }} id="resource_groupby_elementObjectType"  label="ElementObjectType" style="max-width:fit-content"></bim-button>
@@ -1765,7 +1774,7 @@ export function MainViewer () {
                                         dynamicResourceTable.columns = ['ElementName']
                                         normalizeResourceCost ?
                                             dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
-                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizationQuantity','NormalizedCost']
+                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
                                         normalizeResourceCost ? setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups_withNormalization) : setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups)
                                         dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value
                                     }} id="resource_groupby_costrange"  label="Cost Range" style="max-width:fit-content"></bim-button>
@@ -1782,9 +1791,9 @@ export function MainViewer () {
                                         dynamicResourceTable.columns = ['ResourceName']
                                         normalizeResourceCost ?
                                             dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ResourceName','NormalizedValue','ResourceDescription','ResourceUnitCost','ResourceCostRange'] :
-                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ResourceName','NormalizedValue','ResourceDescription','ResourceUnitCost','ResourceCostRange','NormalizationQuantity','NormalizedCost']
+                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ResourceName','NormalizedValue','ResourceDescription','ResourceUnitCost','ResourceCostRange','NormalizedCost']
                                         normalizeResourceCost ? setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_ResourceGroup_withNormalization) : setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_ResourceGroup)
-                                        dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value.length > 0 ? currentVisibleColumnsResourceDropdown.value : normalizeResourceCost ? ['ResourceName', 'ElementIfcClass', 'ResourceCost', 'ElementQuantity', 'NormalizationQuantity', 'NormalizedCost'] : ['ResourceName', 'ElementIfcClass', 'ResourceCost', 'ElementQuantity']
+                                        dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value.length > 0 ? currentVisibleColumnsResourceDropdown.value : normalizeResourceCost ? ['ResourceName', 'ElementIfcClass', 'ResourceCost', 'ElementQuantity', 'NormalizedCost'] : ['ResourceName', 'ElementIfcClass', 'ResourceCost', 'ElementQuantity']
                                     }} id="resource_groupby_resource"  label="Resource" style="max-width:fit-content"></bim-button>
                                     <bim-label>Sort by:</bim-label>
                                     ${sortbyResourceDropdown}
@@ -1998,7 +2007,7 @@ export function MainViewer () {
                         const costItemCost = ((costValue.AppliedValue as any)[0].ValueComponent as FRAGS.ItemAttribute).value as number | null
 
                         let normalizationValue: number | undefined
-                        let normalizationThenByValue: number | undefined
+                        let normalizationThenByValue: number | undefined = 1
                         if (normalizationThenBy == 'Property'){
                             normalizationThenByValue = propertyNormalizationThenByByItemId.get(Number(itemId))
                         } else if (normalizationThenBy == 'Attribute'){
@@ -2017,14 +2026,26 @@ export function MainViewer () {
                         } else if (normalization == 'Number'){
                             normalizationValue = numberNormalizationByItemId.get(Number(itemId))
                         }
-                        if (!normalizationThenBy || normalizationThenBy == 'None') normalizationThenByValue = 1
-                        const finalNormalizationValue = (normalizationValue && normalizationThenByValue) ? (normalizationValue * normalizationThenByValue) : undefined //invert the value to use it for normalization
+
+                        let finalNormalizedCost = null
+                        let finalNormalizationValue = undefined
+                        if (normalizationOperatorOne == 'Divide' && normalizationOperatorTwo == 'Divide'){
+                            finalNormalizedCost = (normalizationValue && normalizationThenByValue && costItemCost !== null) ? costItemCost / normalizationValue / normalizationThenByValue : null
+                            finalNormalizationValue = (normalizationValue && normalizationThenByValue) ? normalizationValue * normalizationThenByValue : undefined
+                        } else if (normalizationOperatorOne == 'Divide' && normalizationOperatorTwo == 'Multiply'){
+                            finalNormalizedCost = (normalizationValue && normalizationThenByValue && costItemCost !== null) ? costItemCost / normalizationValue * normalizationThenByValue : null
+                            finalNormalizationValue = (normalizationValue && normalizationThenByValue) ? normalizationValue / normalizationThenByValue : undefined
+                        } else if (normalizationOperatorOne == 'Multiply' && normalizationOperatorTwo == 'Divide'){
+                            finalNormalizedCost = (normalizationValue && normalizationThenByValue && costItemCost !== null) ? costItemCost * normalizationValue / normalizationThenByValue : null
+                            finalNormalizationValue = (normalizationValue && normalizationThenByValue) ? normalizationThenByValue / normalizationValue : undefined
+                        } else if (normalizationOperatorOne == 'Multiply' && normalizationOperatorTwo == 'Multiply'){
+                            finalNormalizedCost = (normalizationValue && normalizationThenByValue && costItemCost !== null) ? costItemCost * normalizationValue * normalizationThenByValue : null
+                            finalNormalizationValue = (normalizationValue && normalizationThenByValue) ? 1/(normalizationValue * normalizationThenByValue) : undefined
+                        }
+
                         finalNormalizationValueByItemId.set(Number(itemId), finalNormalizationValue)
                         
-                        const normalizedCostItemCost = costItemCost === null || finalNormalizationValue === undefined
-                            ? null
-                            : costItemCost / finalNormalizationValue
-                        const costToAdd = normalization === 'None' ? costItemCost : normalizedCostItemCost
+                        const costToAdd = normalization === 'None' ? costItemCost : finalNormalizedCost
                         
                         if (costItemObjectType != IfcFileLabel_CostAssignment) continue //ATTENTION!!! this value is USERDEFINED so it could be different in projects
                         if (costToAdd === null || item_totalCost_map[itemId] === null) {
@@ -2348,7 +2369,7 @@ export function MainViewer () {
             const resDisplay: string = (countResources==0||countResources=='loading...') ? 'none' : ''
             const colorRangeDisplay : string = (Number(countItems)<100||countItems=='loading...') ? 'none' : ''
             return BUI.html`
-                <div style="margin-top:5px; border-top:1px solid var(--bim-ui_bg-contrast-20); padding-top:0.5rem">
+                <div>
                     <bim-label>Elements count: ${countItems}</bim-label>
                     <bim-label>Cost Items count: ${countCostItems}</bim-label>
                     <bim-label style="display:${resDisplay}">Resources count: ${countResources}</bim-label>
@@ -3039,7 +3060,6 @@ export function MainViewer () {
                 <bim-option checked id="visibleColumnsDropdown_classicGroups-Cost" label='Cost' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option checked id="visibleColumnsDropdown_classicGroups-Quantity" label='Quantity' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option checked id="visibleColumnsDropdown_classicGroups-CostItemUnitCost" label='CostItemUnitCost' style="padding:0 10px 0 10px"></bim-option>
-                <bim-option checked id="visibleColumnsDropdown_classicGroups-NormalizationQuantity" label='NormalizationQuantity' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option checked id="visibleColumnsDropdown_classicGroups-NormalizedCost" label='NormalizedCost' style="padding:0 10px 0 10px"></bim-option>
             </bim-dropdown>`
         )
@@ -3059,7 +3079,6 @@ export function MainViewer () {
                 <bim-option checked id="visibleColumnsDropdown_CostItemGroup-ElementIfcClass" label='ElementIfcClass' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option checked id="visibleColumnsDropdown_CostItemGroup-Cost" label='Cost' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option checked id="visibleColumnsDropdown_CostItemGroup-Quantity" label='Quantity' style="padding:0 10px 0 10px"></bim-option>
-                <bim-option checked id="visibleColumnsDropdown_CostItemGroup-NormalizationQuantity" label='NormalizationQuantity' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option checked id="visibleColumnsDropdown_CostItemGroup-NormalizedCost" label='NormalizedCost' style="padding:0 10px 0 10px"></bim-option>
             </bim-dropdown>`
         )
@@ -3087,7 +3106,6 @@ export function MainViewer () {
                 <bim-option checked id="visibleColumnsResourceDropdown_classicGroups-ResourceCost-normalized" label='ResourceCost' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option checked id="visibleColumnsResourceDropdown_classicGroups-ResourceUnitCost-normalized" label='ResourceUnitCost' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option checked id="visibleColumnsResourceDropdown_classicGroups-ElementQuantity-normalized" label='ElementQuantity' style="padding:0 10px 0 10px"></bim-option>
-                <bim-option checked id="visibleColumnsResourceDropdown_classicGroups-NormalizationQuantity" label='NormalizationQuantity' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option checked id="visibleColumnsResourceDropdown_classicGroups-NormalizedCost" label='NormalizedCost' style="padding:0 10px 0 10px"></bim-option>
             </bim-dropdown>`
         )
@@ -3107,7 +3125,6 @@ export function MainViewer () {
                 <bim-option checked id="visibleColumnsResourceDropdown_ResourceGroup-ElementIfcClass-normalized" label='ElementIfcClass' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option checked id="visibleColumnsResourceDropdown_ResourceGroup-ResourceCost-normalized" label='ResourceCost' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option checked id="visibleColumnsResourceDropdown_ResourceGroup-ElementQuantity-normalized" label='ElementQuantity' style="padding:0 10px 0 10px"></bim-option>
-                <bim-option checked id="visibleColumnsResourceDropdown_ResourceGroup-NormalizationQuantity" label='NormalizationQuantity' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option checked id="visibleColumnsResourceDropdown_ResourceGroup-NormalizedCost" label='NormalizedCost' style="padding:0 10px 0 10px"></bim-option>
             </bim-dropdown>`
         )
@@ -3156,13 +3173,13 @@ export function MainViewer () {
         categoriesDropdown.searchBox = true
         //normalization dropdown menu
         const normalizationPSetName = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='Pset Name'></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='Pset Name' style="min-width: 5rem"></bim-text-input>`})
         const normalizationPropertyName = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='Property Name'></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='Property Name' style="min-width: 5rem"></bim-text-input>`})
         const normalizationAttributeName = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='Attribute Name'></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='Attribute Name' style="min-width: 5rem"></bim-text-input>`})
         const normalizationNumber = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='e.g.: 123.456'></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='e.g.: 123.456' style="min-width: 5rem"></bim-text-input>`})
         const normalizationPropertyChoiceButton = BUI.Component.create<BUI.Button>(() => {
             return BUI.html`
                 <bim-button 
@@ -3189,9 +3206,12 @@ export function MainViewer () {
         normalizationAttributeName.style.display = 'none'
         normalizationNumber.style.display = 'none'
         normalizationPropertyChoiceButton.style.display = 'none'
+        const normalizationParametersLabel = BUI.Component.create<BUI.Label>(() => {
+            return BUI.html`<bim-label icon='gravity-ui:chart-area-stacked-normalized'>Normalization:</bim-label>`}
+        )
         const normalizationDropdown = BUI.Component.create<BUI.Dropdown>(
             () => BUI.html`
-            <bim-dropdown name="normalizationOptions" label='Normalize Cost By' icon='gravity-ui:chart-area-stacked-normalized' style="min-width:fit-content">
+            <bim-dropdown name="normalizationOptions" label='Parameter one (NP1)' icon='ph:number-circle-one' style="min-width:fit-content; margin-left:1rem">
                 <bim-option label='None' icon='mdi:denied' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option label='Number' icon='cuida:number-outline' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option label='Volume' icon='proicons:cube' style="padding:0 10px 0 10px"></bim-option>
@@ -3202,13 +3222,13 @@ export function MainViewer () {
         normalizationDropdown.style.display = ''
         //normalization "thenBy" dropdown menu
         const normalizationThenByPSetName = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='Pset Name'></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='Pset Name' style="min-width: 5rem"></bim-text-input>`})
         const normalizationThenByPropertyName = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='Property Name'></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='Property Name' style="min-width: 5rem"></bim-text-input>`})
         const normalizationThenByAttributeName = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='Attribute Name'></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='Attribute Name' style="min-width: 5rem"></bim-text-input>`})
         const normalizationThenByNumber = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='e.g.: 123.456'></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='e.g.: 123.456' style="min-width: 5rem"></bim-text-input>`})
         const normalizationThenByPropertyChoiceButton = BUI.Component.create<BUI.Button>(() => {
             return BUI.html`
                 <bim-button 
@@ -3237,7 +3257,7 @@ export function MainViewer () {
         normalizationThenByPropertyChoiceButton.style.display = 'none'
         const normalizationThenByDropdown = BUI.Component.create<BUI.Dropdown>(
             () => BUI.html`
-            <bim-dropdown name="normalizationThenByOptions" label='Then By (double normalization)' icon='gg:corner-down-right' style="min-width:fit-content; margin-left:1rem">
+            <bim-dropdown name="normalizationThenByOptions" label='Parameter two (NP2)' icon='ph:number-circle-two' style="min-width:fit-content; margin-left:1rem">
                 <bim-option label='None' icon='mdi:denied' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option label='Number' icon='cuida:number-outline' style="padding:0 10px 0 10px"></bim-option>
                 <bim-option label='Volume' icon='proicons:cube' style="padding:0 10px 0 10px"></bim-option>
@@ -3247,15 +3267,76 @@ export function MainViewer () {
         )
         normalizationThenByDropdown.style.display = ''
 
+        const normalizationFormulaLabel = BUI.Component.create<BUI.Label>(() => {
+            return BUI.html`<bim-label icon='fluent:math-formula-16-filled' style="min-width:fit-content; margin-left:1rem">Formula:</bim-label>`
+        })
+        const normalizationFormulaCostLabel = BUI.Component.create<BUI.Button>(() => {
+            return BUI.html`<bim-button disabled label='Cost' style="max-width: fit-content"></bim-button>`
+        })
+        const normalizationFormula_OperatorOne = BUI.Component.create<BUI.Button>(() => {
+            return BUI.html`
+                <bim-button 
+                icon='mdi:divide' 
+                style='max-width: fit-content'
+                @click=${(e:Event) => {
+                    const btn = e.target as BUI.Button;
+                    btn.icon = btn.icon=='mdi:divide'?'mdi:multiply':'mdi:divide';
+                }}
+                >
+                </bim-button>
+            `
+        })
+        const normalizationFormula_OperatorTwo = BUI.Component.create<BUI.Button>(() => {
+            return BUI.html`
+                <bim-button 
+                icon='mdi:divide' 
+                style='max-width: fit-content'
+                @click=${(e:Event) => {
+                    const btn = e.target as BUI.Button;
+                    btn.icon = btn.icon=='mdi:divide'?'mdi:multiply':'mdi:divide';
+                }}
+                >
+                </bim-button>
+            `
+        })
+        const normalizationFormula_ParameterOne = BUI.Component.create<BUI.Button>(() => {
+            return BUI.html`
+                <bim-button 
+                label='NP1'
+                style='max-width: fit-content'
+                @click=${(e:Event) => {
+                    const btn = e.target as BUI.Button;
+                    btn.label = btn.label=='NP1'?'NP2':'NP1';
+                }}
+                >
+                </bim-button>
+            `
+        })
+        const normalizationFormula_ParameterTwo = BUI.Component.create<BUI.Button>(() => {
+            return BUI.html`
+                <bim-button 
+                label='NP2'
+                style='max-width: fit-content'
+                @click=${(e:Event) => {
+                    const btn = e.target as BUI.Button;
+                    btn.label = btn.label=='NP2'?'NP1':'NP2';
+                }}
+                >
+                </bim-button>
+            `
+        })
+
         resourcesDropdown.addEventListener('change', (event) => {
             if (!event.target) return
             if ((event.target as any).value[0] == IfcFileLabel_TotalCost){
                 normalizationDropdown.style.display = ''
                 limitToCostItemName.style.display = ''
+                normalizationFormulaCostLabel.label = (event.target as any).value[0]
             } else {
                 normalizationDropdown.style.display = ''
                 limitToCostItemName.style.display = 'none'
                 limitToCostItemName.value = ''
+                normalizationFormulaCostLabel.label = (event.target as any).value[0] + ' COST'
             }
         })
         normalizationDropdown.addEventListener('change', (event) => {
@@ -3465,6 +3546,7 @@ export function MainViewer () {
                     ${limitToSelection}
                     ${limitToCostItemName}
                     ${ifcClassesDiv}
+                    ${normalizationParametersLabel}
                     <div style="display:flex; gap: 0.5rem; align-items:center">
                         ${normalizationDropdown}
                         ${normalizationPropertyChoiceButton}
@@ -3480,6 +3562,18 @@ export function MainViewer () {
                         ${normalizationThenByPropertyName}
                         ${normalizationThenByAttributeName}
                         ${normalizationThenByNumber}
+                    </div>
+                    <div style="display:flex; gap: 0.5rem; align-items:center; justify-content:space-between">
+                        <div style="display:flex; gap: 0.5rem; align-items:center">
+                            ${normalizationFormulaLabel}
+                        </div>
+                        <div style="display:flex; gap: 0.5rem; align-items:center">
+                            ${normalizationFormulaCostLabel}
+                            ${normalizationFormula_OperatorOne}
+                            ${normalizationFormula_ParameterOne}
+                            ${normalizationFormula_OperatorTwo}
+                            ${normalizationFormula_ParameterTwo}
+                        </div>
                     </div>
                     <div style="display:flex; flex-direction:row; gap: 1rem; align-items:center; justify-content:space-between">
                         <div style="display:flex; gap: 0.5rem; align-items:center">
@@ -3504,10 +3598,12 @@ export function MainViewer () {
                         </div>
                     </div>
                     ${removeNullValues}
-                    ${countLabel}
-                    <div style="display: flex; gap: 0.5rem; margin-top: 0.5rem;">
-                        <bim-button icon='ri:brush-ai-fill' label='COLOR' @click=${onColorByCost}></bim-button>
-                        <bim-button icon='material-symbols:check-circle' label='SELECT' @click=${onColorByCost}></bim-button>
+                    <div style="display:flex; gap: 0.5rem; align-items:center; justify-content:space-between; border-top:1px solid var(--bim-ui_bg-contrast-20); margin-top:0rem; padding-top:0.5rem; padding-left:0.5rem; padding-right:0.5rem">
+                        ${countLabel}
+                        <div style="display: flex; gap: 0.5rem;">
+                            <bim-button icon='ri:brush-ai-fill' label='COLOR' style="height: 2rem;" @click=${onColorByCost}></bim-button>
+                            <bim-button icon='material-symbols:check-circle' label='SELECT' style="height: 2rem;" @click=${onColorByCost}></bim-button>
+                        </div>
                     </div>
                 </bim-panel-section>
             `
@@ -3589,7 +3685,6 @@ export function MainViewer () {
                 Model: string,
                 ItemId?: number,
                 GlobalId?: string,
-                NormalizationQuantity?: string,
                 NormalizedCost: string,
             }
             //tables
@@ -3603,7 +3698,6 @@ export function MainViewer () {
                         ElementIfcClass: '',
                         Cost: '',
                         NormalizedCost: '',
-                        NormalizationQuantity: '',
                         Quantity: '',
                         Currency: '',
                         CostItemName: '',
@@ -3750,7 +3844,6 @@ export function MainViewer () {
 
                                 const normalizationValue = model_normalizationValueByItemId[model]?.get(Number(itemId))
                                 dynamicRow.data.NormalizedCost = normalization ? `${normalizationValue?formatNumber_Cost(costValueAppliedValue/normalizationValue):'nd'} ${currency}` : 'nd'
-                                dynamicRow.data.NormalizationQuantity = normalization ? `${normalizationValue?formatNumber(normalizationValue):'nd'}` : 'nd'
                                 dynamicRow.data.CostRange = 'nd'
                                 
                                 itemTotalCost += costValueAppliedValue //element total cost: sum of all cost item related
@@ -4080,9 +4173,9 @@ export function MainViewer () {
             dynamicCostTable.columns = ['ElementName']
             normalization ? 
                 dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
-                dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizationQuantity','NormalizedCost']
+                dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
             normalization ? 
-                dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value.length > 0 ? currentVisibleColumnsDropdown.value : ['CostItemName','CostItemDescription','Cost','Quantity','CostItemUnitCost','NormalizationQuantity','NormalizedCost'] :
+                dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value.length > 0 ? currentVisibleColumnsDropdown.value : ['CostItemName','CostItemDescription','Cost','Quantity','CostItemUnitCost','NormalizedCost'] :
                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value.length > 0 ? currentVisibleColumnsDropdown.value : ['CostItemName','CostItemDescription','Cost','Quantity','CostItemUnitCost']
 
             const onCreateChart_IfcClass = () => {
@@ -4206,7 +4299,7 @@ export function MainViewer () {
                                 dynamicCostTable.columns = ['ElementIfcClass','ElementName']
                                 normalization ?
                                     dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementIfcClass','Currency','ElementName','CostRange'] :
-                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementIfcClass','Currency','ElementName','NormalizationQuantity','NormalizedCost','CostRange']
+                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementIfcClass','Currency','ElementName','NormalizedCost','CostRange']
                                 normalization ? setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups_withNormalization) : setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups)
                                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value
                             }} id="groupby_ifcclass" label="IFC Class" style="max-width:fit-content"></bim-button>
@@ -4224,7 +4317,7 @@ export function MainViewer () {
                                 dynamicCostTable.columns = ['ElementName']
                                 normalization ? 
                                     dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
-                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizationQuantity','NormalizedCost']
+                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
                                 normalization ? setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups_withNormalization) : setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups)
                                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value
                             }} id="groupby_elementName" label="ElementName" style="max-width:fit-content; background-color:var(--background-200)"></bim-button>
@@ -4242,7 +4335,7 @@ export function MainViewer () {
                                 dynamicCostTable.columns = ['ElementName']
                                 normalization ? 
                                     dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
-                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizationQuantity','NormalizedCost']
+                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
                                 normalization ? setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups_withNormalization) : setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups)
                                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value
                             }} id="groupby_elementObjectType" label="ElementObjectType" style="max-width:fit-content"></bim-button>
@@ -4260,7 +4353,7 @@ export function MainViewer () {
                                 dynamicCostTable.columns = ['ElementName']
                                 normalization ? 
                                     dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
-                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizationQuantity','NormalizedCost']
+                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
                                 normalization ? setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups_withNormalization) : setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups)
                                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value
                             }} id="groupby_costrange" ${BUI.ref((el) => {groupBy_CostRange_Btn = el as BUI.Button})} tooltip-text="Enabled only for cost analysis coloured panel" label="Cost Range" style="max-width:fit-content; z-index:100"></bim-button>
@@ -4278,12 +4371,12 @@ export function MainViewer () {
                                 dynamicCostTable.columns = ['CostItemName']
                                 normalization ?
                                     dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','CostItemDescription','CostItemUnitCost','CostItemName','Currency','CostRange'] :
-                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','CostItemDescription','CostItemUnitCost','CostItemName','Currency','NormalizationQuantity','NormalizedCost','CostRange']
+                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','CostItemDescription','CostItemUnitCost','CostItemName','Currency','NormalizedCost','CostRange']
                                 normalization ? setVisibleColumnsDropdown(visibleColumnsDropdown_CostItemGroup_withNormalization) : setVisibleColumnsDropdown(visibleColumnsDropdown_CostItemGroup)
                                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value.length > 0 ?
                                     currentVisibleColumnsDropdown.value :
                                     normalization ?
-                                        ['ElementName','ElementIfcClass','Cost','Quantity','NormalizationQuantity','NormalizedCost'] :
+                                        ['ElementName','ElementIfcClass','Cost','Quantity','NormalizedCost'] :
                                         ['ElementName','ElementIfcClass','Cost','Quantity']
                                 dynamicCostTable.data = [...dynamicCostTable.data]
                                 dynamicCostTable.requestUpdate()
