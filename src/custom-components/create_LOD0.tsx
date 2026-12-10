@@ -417,6 +417,10 @@ export async function create_LOD0 (
                     [convertedParamOneB]: { value: formatNumber(set[convertedParamOneB]) },
                     [convertedParamTwo]: { value: formatNumber(set[convertedParamTwo]) },
                     [convertedParamTwoB]: { value: formatNumber(set[convertedParamTwoB]) },
+                    P1_NumeratorRaw: { value: set[convertedParamOne] },
+                    P1_DenominatorRaw: { value: set[convertedParamOneB] },
+                    P2_NumeratorRaw: { value: set[convertedParamTwo] },
+                    P2_DenominatorRaw: { value: set[convertedParamTwoB] },
                 }
             }
             pSetsData[bar_name] = {

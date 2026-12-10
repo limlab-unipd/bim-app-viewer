@@ -166,10 +166,6 @@ export async function create_LOD1 (
             if (!sum[section]) {
                 sum[section] = { sumOne:0, sumOneB:0, sumTwo:0, sumTwoB:0 }
             }
-            //row[paramOne] ? sum[section].sumOne += Number(row[paramOne]) : null
-            row[paramOneB] ? sum[section].sumOneB += Number(row[paramOneB]) : null
-            row[paramTwo] ? sum[section].sumTwo += Number(row[paramTwo]) : null
-            row[paramTwoB] ? sum[section].sumTwoB += Number(row[paramTwoB]) : null
     
             dataSuburbBySection[section] ? '' : dataSuburbBySection[section] = {}
             dataSuburbBySection[section].suburb = name
@@ -205,7 +201,9 @@ export async function create_LOD1 (
     
         const dataOfSuburbSectionKey:{[key:string]:any}={}
         for (const [,row] of Object.entries(dataOfSuburb)) {
-            dataOfSuburbSectionKey[row[groupColumn.lod1]] ? dataOfSuburbSectionKey[row[groupColumn.lod1]].push(row) : dataOfSuburbSectionKey[row[groupColumn.lod1]]=[]
+            const section = row[groupColumn.lod1]
+            if (!dataOfSuburbSectionKey[section]) dataOfSuburbSectionKey[section] = []
+            dataOfSuburbSectionKey[section].push(row)
         }
 
         const envMaterials = environmentalArrowData.getChild('Material category')

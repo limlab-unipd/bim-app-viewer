@@ -61,7 +61,8 @@ export async function createTable (
 
     const highlighter = components.get(OBCF.Highlighter)
     await onClearPanel(panelDown)
-    let param1_cityTotal = 0, param2_cityTotal = 0
+    let param1NumeratorTotal = 0, param1DenominatorTotal = 0
+    let param2NumeratorTotal = 0, param2DenominatorTotal = 0
 
     //CREATE THE TABLE
     type tableType = {
@@ -92,7 +93,7 @@ export async function createTable (
     urbanTable.hiddenColumns = ['modelId', 'localId']
 
     for (const [modelName,model] of fragments.list.entries()){
-        if (modelName.includes('DELTA')) continue //non considera il modello DELTA
+        if (model.isDeltaModel || !modelName.includes('LOD_0_')) continue
         const items = await model.getItems()
         // get attributes and relations of bar
         const barsData = await fragments.getData({[modelName]:new Set(items.keys())},{
@@ -104,6 +105,7 @@ export async function createTable (
         })
         // get color of bar
         for (const itemData of barsData[modelName]){
+            if ((itemData._category as ItemAttribute | undefined)?.value !== barsIfcCategory) continue
             let color: string = ''
             switch (true) {
                 case (highlighter.selection.LOD_0_color_0_02?.[modelName]?.has((itemData._localId as ItemAttribute).value)): //optional chaining check needed because sometimes some ranges are empty
@@ -130,12 +132,26 @@ export async function createTable (
             //get psets data of previous local ids
             let pSets = await model.getItemsData(pSetsLocalIds)
             pSets = pSets.filter(item => (item.Name as ItemAttribute).value == 'EnvironmentalAnalysisData') //mantiene solo i pset con quel nome
+            const pSet = pSets[0]
+            if (!pSet) throw new Error(`EnvironmentalAnalysisData property set missing for LOD0 item ${(itemData.Name as ItemAttribute).value}`)
             const param1 = (pSets[0][paramOne] as ItemAttribute).value
             const param2 = (pSets[0][paramTwo] as ItemAttribute).value
-            const param1Number = parseFormattedNumber(param1)
-            const param2Number = parseFormattedNumber(param2)
-            param1_cityTotal += Number.isFinite(param1Number) ? param1Number : 0
-            param2_cityTotal += Number.isFinite(param2Number) ? param2Number : 0
+            const suburb = (itemData.Name as ItemAttribute).value
+            const readRawValue = (propertyName:string) => {
+                const property = pSet[propertyName] as ItemAttribute | undefined
+                if (!property) throw new Error(`Missing raw indicator property ${propertyName} for LOD0 suburb ${suburb}`)
+                const value = Number(property.value)
+                if (!Number.isFinite(value)) throw new Error(`Non-finite raw indicator property ${propertyName} for LOD0 suburb ${suburb}`)
+                return value
+            }
+            const p1Numerator = readRawValue('P1_NumeratorRaw')
+            const p1Denominator = readRawValue('P1_DenominatorRaw')
+            const p2Numerator = readRawValue('P2_NumeratorRaw')
+            const p2Denominator = readRawValue('P2_DenominatorRaw')
+            param1NumeratorTotal += p1Numerator
+            param1DenominatorTotal += p1Denominator
+            param2NumeratorTotal += p2Numerator
+            param2DenominatorTotal += p2Denominator
             //aggiunge le righe nella tabella
             urbanTable.data.push({
                 data: {
@@ -149,6 +165,8 @@ export async function createTable (
             })
         }
     }
+    const param1_cityTotal = param1DenominatorTotal === 0 ? null : param1NumeratorTotal / param1DenominatorTotal
+    const param2_cityTotal = param2DenominatorTotal === 0 ? null : param2NumeratorTotal / param2DenominatorTotal
     urbanTable.dataTransform.Name = (value, rowData) => { //color also the total resource cost in the table with the same color of related element
         const { modelId, localId } = rowData
         return BUI.html`
@@ -234,8 +252,8 @@ export async function createTable (
                             <bim-label style='color: var(--bim-label--c, var(--bim-ui_bg-contrast-60)); --bim-label--c: var(--bim-panel--c, var(--bim-ui_bg-contrast-80)); margin-bottom: 0.25rem'>
                                 Totals
                             </bim-label>
-                            <bim-label>${`${paramOne}: ${formatNumber(param1_cityTotal)}`}</bim-label>
-                            <bim-label>${`${paramTwo}: ${formatNumber(param2_cityTotal)}`}</bim-label>
+                            <bim-label>${`${paramOne}: ${param1_cityTotal === null ? 'N/A (denominatore totale pari a zero)' : formatNumber(param1_cityTotal)}`}</bim-label>
+                            <bim-label>${`${paramTwo}: ${param2_cityTotal === null ? 'N/A (denominatore totale pari a zero)' : formatNumber(param2_cityTotal)}`}</bim-label>
                         </div>
                         <div style="display: flex;gap: 0.5rem;flex-shrink: 0; flex-direction: row;">
                             <bim-label>Sort by:</bim-label>
@@ -247,6 +265,7 @@ export async function createTable (
                             <bim-label>Hint: </bim-label>
                             <bim-button tooltip-text="Click on item's name to add it to the selection" icon='majesticons:lightbulb-shine' style="max-width:fit-content; background:none; background-color:transparent !important; z-index:100"></bim-button>
                             <bim-button tooltip-text="Click this icon around to select all item's children" icon='hugeicons:cursor-magic-selection-04' style="max-width:fit-content; background:none; background-color:transparent !important; z-index:100"></bim-button>
+                            <bim-button tooltip-text="ATTENTION: ratios are not additive across LODs. Numerators and denominators are summed separately, then divided." icon='andrsrxn:warning-triangle' style="max-width:fit-content; background:none; background-color:transparent !important; z-index:100"></bim-button>
                         </div>
                     </div>
                     ${urbanTable}
