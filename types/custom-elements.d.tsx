@@ -1,4 +1,4 @@
-declare global {
+declare module 'react' {
     namespace JSX {
         interface IntrinsicElements {
         'bim-grid': any;

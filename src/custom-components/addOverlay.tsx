@@ -8,9 +8,9 @@ import * as BUI from '@thatopen/ui'
  * @param time - Time (in milliseconds) that overlay is shown up
  * @returns The message print on top of the page
  */
-export const addOverlay = (sentence:BUI.TemplateResult=BUI.html`Overlay <b>example</b>`,urgency:string='normal', time:number=5000) => {
+export const addOverlay = (sentence:BUI.TemplateResult=BUI.html`Overlay <b>example</b>`,urgency:string='normal', time:number=4000) => {
     const overlay = document.getElementById("overlay");
-    const color = urgency=='warning' ? 'rgba(198, 0, 0, 0.5)' : 'rgba(0, 0, 0, 0.3)'
+    const color = urgency=='warning' ? 'rgba(198, 0, 0, 0.5)' : 'rgba(0, 0, 0, 0.2)'
     if (overlay) {
         const label = BUI.Component.create<HTMLDivElement>(() => {
             return BUI.html`
@@ -19,8 +19,6 @@ export const addOverlay = (sentence:BUI.TemplateResult=BUI.html`Overlay <b>examp
             </div>`
         })
         overlay.appendChild(label)
-        setTimeout(() => {
-            label.style.display = "none";
-        }, time); // Nasconde dopo x millisecondi
+        setTimeout(() => label.remove(), time);
     }
 }

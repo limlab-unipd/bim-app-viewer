@@ -4,11 +4,12 @@ import * as Router from 'react-router-dom'
 
 import { InfoPage } from './viewer-components/InfoPage'
 import { MenuSidebar } from './viewer-components/MenuSidebar'
-import { MainViewer } from './viewer-components/MainViewer'
 import { HomePage } from './viewer-components/HomePage'
 import { SurveyPage } from './viewer-components/SurveyPage'
 import * as BUI from '@thatopen/ui'
-//import { UrbanViewer } from './viewer-components/UrbanViewer'
+const MainViewer = React.lazy(() =>
+    import('./viewer-components/MainViewer').then(({ MainViewer }) => ({ default: MainViewer }))
+)
 
 //#region REACT COMPONENTS
 function UrbanViewerRedirect() {
@@ -39,7 +40,9 @@ appRoot.render(
                     element={
                         <div className="app-layout">
                             <MenuSidebar />
-                            <MainViewer />
+                            <React.Suspense fallback={<div role="status">Loading viewer…</div>}>
+                                <MainViewer />
+                            </React.Suspense>
                         </div>
                     }
                 />

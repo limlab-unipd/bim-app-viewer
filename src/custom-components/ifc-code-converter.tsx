@@ -1,5 +1,12 @@
 import * as WEBIFC from "web-ifc";
 
+const classNamesByCode = new Map<number, string>();
+for (const [name, value] of Object.entries(WEBIFC)) {
+    if (typeof value === 'number' && !classNamesByCode.has(value)) {
+        classNamesByCode.set(value, name);
+    }
+}
+
 /**
  * Returns the names of the IFC classes corresponding to the provided numeric codes.
  *
@@ -7,12 +14,7 @@ import * as WEBIFC from "web-ifc";
  * @returns Array of corresponding IFC class names
  */
 export function getIFCClassNamesFromCodes(codes: number[]): string[] {
-    return codes.map(code => {
-        const className = Object.keys(WEBIFC).find(
-        key => (WEBIFC as any)[key] === code
-        );
-        return className || `UNKNOWN_TYPE_${code}`;
-    });
+    return codes.map(code => classNamesByCode.get(code) ?? `UNKNOWN_TYPE_${code}`);
 }
 
 /**

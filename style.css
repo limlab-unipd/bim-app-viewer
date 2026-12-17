@@ -145,6 +145,59 @@ body {
     z-index: 0;
 }
 
+.viewer-panel-layout {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    box-sizing: border-box;
+    overflow: hidden;
+    pointer-events: none;
+}
+
+.viewer-panel-layout > bim-panel,
+.viewer-panel-layout > bim-toolbar {
+    min-width: 0;
+    min-height: 0;
+    margin: 5px;
+    pointer-events: auto;
+}
+
+.viewer-panel-layout > [hidden] {
+    display: none !important;
+}
+
+.viewer-panel-divider {
+    position: absolute;
+    z-index: 51;
+    pointer-events: auto;
+    touch-action: none;
+}
+
+.viewer-panel-divider[data-edge="left"],
+.viewer-panel-divider[data-edge="right"] {
+    top: 0;
+    bottom: 0;
+    width: 10px;
+    cursor: col-resize;
+}
+
+.viewer-panel-divider[data-edge="left"] { left: calc(var(--viewer-panel-left) - 5px); }
+.viewer-panel-divider[data-edge="right"] { right: calc(var(--viewer-panel-right) - 5px); }
+.viewer-panel-layout.has-left-panel.has-bottom-panel .viewer-panel-divider[data-edge="right"] {
+    bottom: var(--viewer-panel-down);
+}
+
+.viewer-panel-divider[data-edge="down"] {
+    left: 0;
+    right: 0;
+    bottom: calc(var(--viewer-panel-down) - 5px);
+    height: 10px;
+    cursor: row-resize;
+}
+
+.viewer-panel-layout.has-left-panel .viewer-panel-divider[data-edge="down"] { left: var(--viewer-panel-left); }
+.viewer-panel-layout.has-right-panel:not(.has-left-panel) .viewer-panel-divider[data-edge="down"] { right: var(--viewer-panel-right); }
+
 .pages-header{
     font-size: 3rem;
     font-weight: bold;
@@ -284,4 +337,59 @@ input[type="range"]::-moz-range-thumb {
     background-color: rgba(0, 0, 0, 0.3);
     backdrop-filter: blur(6px);
     -webkit-backdrop-filter: blur(6px);
+}
+
+.cost-analysis-control-group {
+    display: flex;
+    flex-direction: column;
+}
+
+.cost-analysis-controls {
+    --cost-analysis-controls-transition: 250ms cubic-bezier(0.65, 0.05, 0.36, 1);
+    display: grid;
+    grid-template-rows: 1fr;
+    transition: grid-template-rows var(--cost-analysis-controls-transition);
+}
+
+.cost-analysis-controls[inert] {
+    grid-template-rows: 0fr;
+    transition-delay: 100ms;
+}
+
+.cost-analysis-controls > div {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    min-height: 0;
+    overflow-y: clip;
+}
+
+.cost-analysis-controls > div > :first-child {
+    margin-top: 0.75rem;
+}
+
+.cost-analysis-controls > div > div {
+    opacity: 1;
+    transition: transform var(--cost-analysis-controls-transition), opacity var(--cost-analysis-controls-transition);
+}
+
+.cost-analysis-controls > div > :nth-child(2) {
+    transition-delay: 50ms;
+}
+
+.cost-analysis-controls > div > :nth-child(3) {
+    transition-delay: 100ms;
+}
+
+.cost-analysis-controls[inert] > div > div {
+    transform: translateX(-20%);
+    opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .cost-analysis-controls,
+    .cost-analysis-controls[inert],
+    .cost-analysis-controls > div > div {
+        transition: none;
+    }
 }

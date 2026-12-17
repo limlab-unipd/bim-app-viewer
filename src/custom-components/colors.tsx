@@ -30,6 +30,20 @@ type PerModelGrouped = Record<string, GroupedData>;
 
 export const noCostColor = 'rgb(160, 160, 160)';
 
+const costStylePositions: Record<ColorRangeKey, number> = {
+    color_0_02: 0,
+    color_02_04: 0.25,
+    color_04_06: 0.5,
+    color_06_08: 0.75,
+    color_08_1: 1,
+};
+
+type CostStyleName = ColorRangeKey | 'color_nd';
+export const costColorStyles: readonly CostStyleName[] = [
+    ...Object.keys(costStylePositions) as ColorRangeKey[],
+    'color_nd',
+];
+
 // Custom function needed only here
 /**
  * Assigns a discrete color range key based on a normalized value between 0 and 1.
@@ -136,23 +150,31 @@ export const getNormalizedValueFromColor = (color: string, colorscale: string = 
     return undefined;
 };
 
+function getColorForCostStyle(style: CostStyleName, palette: string) {
+    if (style === 'color_nd') return noCostColor;
+    const scale = colorScaleList[palette] ?? colorScaleList.gnylrd;
+    return scale.find(([position]) => position === costStylePositions[style])?.[1] ?? noCostColor;
+}
+
+export function updateCostPalette(highlighter: OBCF.Highlighter, palette: string) {
+    for (const styleName of costColorStyles) {
+        const color = getColorForCostStyle(styleName, palette);
+        for (const name of [styleName, styleName + '_transparent']) {
+            const style = highlighter.styles.get(name);
+            if (style) style.color.setStyle(color);
+        }
+    }
+}
+
 export const setHighlighterStyles = (components:OBC.Components, colorscale:string='gnylrd', lod:number, viewer:string='cost') => {
     const highlighter = components.get(OBCF.Highlighter)
     
     if (viewer=='cost'){
-        highlighter.styles.set('color_0_02', {color: new THREE.Color(colorScaleList[colorscale].find(([pos]) => pos === 0)?.[1]),opacity: 1,transparent: false,renderedFaces: 0,})
-        highlighter.styles.set('color_02_04', {color: new THREE.Color(colorScaleList[colorscale].find(([pos]) => pos === 0.25)?.[1]),opacity: 1,transparent: false,renderedFaces: 0,})
-        highlighter.styles.set('color_04_06', {color: new THREE.Color(colorScaleList[colorscale].find(([pos]) => pos === 0.5)?.[1]),opacity: 1,transparent: false,renderedFaces: 0,})
-        highlighter.styles.set('color_06_08', {color: new THREE.Color(colorScaleList[colorscale].find(([pos]) => pos === 0.75)?.[1]),opacity: 1,transparent: false,renderedFaces: 0,})
-        highlighter.styles.set('color_08_1', {color: new THREE.Color(colorScaleList[colorscale].find(([pos]) => pos === 1)?.[1]),opacity: 1,transparent: false,renderedFaces: 0,})
-        highlighter.styles.set('color_nd', {color: new THREE.Color(noCostColor),opacity: 1,transparent: false,renderedFaces: 0,})
-    
-        highlighter.styles.set('color_0_02_transparent', {color: new THREE.Color(colorScaleList[colorscale].find(([pos]) => pos === 0)?.[1]),opacity: 0.3,transparent: false,renderedFaces: 0,})
-        highlighter.styles.set('color_02_04_transparent', {color: new THREE.Color(colorScaleList[colorscale].find(([pos]) => pos === 0.25)?.[1]),opacity: 0.3,transparent: false,renderedFaces: 0,})
-        highlighter.styles.set('color_04_06_transparent', {color: new THREE.Color(colorScaleList[colorscale].find(([pos]) => pos === 0.5)?.[1]),opacity: 0.3,transparent: false,renderedFaces: 0,})
-        highlighter.styles.set('color_06_08_transparent', {color: new THREE.Color(colorScaleList[colorscale].find(([pos]) => pos === 0.75)?.[1]),opacity: 0.3,transparent: false,renderedFaces: 0,})
-        highlighter.styles.set('color_08_1_transparent', {color: new THREE.Color(colorScaleList[colorscale].find(([pos]) => pos === 1)?.[1]),opacity: 0.3,transparent: false,renderedFaces: 0,})
-        highlighter.styles.set('color_nd_transparent', {color: new THREE.Color(noCostColor),opacity: 0.3,transparent: false,renderedFaces: 0,})
+        for (const name of costColorStyles) {
+            const color = getColorForCostStyle(name, colorscale);
+            highlighter.styles.set(name, { color: new THREE.Color(color), opacity: 1, transparent: false, renderedFaces: 0 });
+            highlighter.styles.set(name + '_transparent', { color: new THREE.Color(color), opacity: 0.3, transparent: false, renderedFaces: 0 });
+        }
     } else {
         switch (lod) {
             case 0:
@@ -203,61 +225,42 @@ export const setHighlighterStyles = (components:OBC.Components, colorscale:strin
  * @returns Tuple: [mapping of model keys to color strings, mapping of model keys to normalized values]
  */
 export function normalizeAndMapToColor (map: PerModelNumberMap, colorscale: string = 'gnylrd', rangeMin: number, rangeMax: number, InInterval: string = 'Inside', NormalOrCost: string = 'Percentile'): [PerModelColorMap, PerModelNumberMap] {
-    const colorScale = colorScaleList[colorscale];
-
-    // Values normalization
-    const entries = Object.entries(map).flatMap(([model, modelMap]) =>
-        Object.entries(modelMap).map(([key, value]) => ({ model, key, value })) //this is an array of objects with model, key and value, where value is the cost value before normalization
-    );
-    const values = entries.map(({ value }) => value) //array of cost values before normalization, used to find min and max for normalization
-    if (values.length === 0) return [{}, {}];
-
-    const min = Math.min(...values);
-    const max = Math.max(...values);
-    const range = max - min || 1;
+    let min = Infinity;
+    let max = -Infinity;
+    for (const values of Object.values(map)) {
+        for (const value of Object.values(values)) {
+            min = Math.min(min, value);
+            max = Math.max(max, value);
+        }
+    }
+    const scale = Number.isFinite(max - min) ? 1 : 0.5;
+    const scaledMin = min * scale;
+    const range = max * scale - scaledMin || 1;
+    const usesNormalizedRange = ['Percentile', 'Normal'].includes(NormalOrCost);
+    const inside = InInterval === 'Inside';
+    const filteredEntries: { model: string; key: string; normalized: number }[] = [];
+    let fMin = Infinity;
+    let fMax = -Infinity;
+    for (const [model, modelMap] of Object.entries(map)) {
+        for (const [key, value] of Object.entries(modelMap)) {
+            const normalized = (value * scale - scaledMin) / range;
+            if (usesNormalizedRange) {
+                const matches = inside
+                    ? normalized >= rangeMin && normalized <= rangeMax
+                    : normalized < rangeMin || normalized > rangeMax;
+                if (!matches) continue;
+            } else if (inside ? value < rangeMin || value > rangeMax : value >= rangeMin && value <= rangeMax) {
+                continue;
+            }
+            filteredEntries.push({ model, key, normalized });
+            fMin = Math.min(fMin, normalized);
+            fMax = Math.max(fMax, normalized);
+        }
+    }
+    if (!filteredEntries.length) return [{}, {}];
 
     const result: PerModelColorMap = {};
-    const tempResultNormalized: PerModelNumberMap = {};
     const resultNormalized: PerModelNumberMap = {};
-    let filteredEntries: { model: string; key: string; normalized: number }[] = []
-    
-    // Here will be done all the filtering of costs according to:
-    //      - rangeMin and rangeMax values
-    //      - values inside or outside the selected range (rangeMin, rangeMax)
-    //      - rangeMin and rangeMax refers to normalized values (0–1) or to actual cost values before normalization
-    if (['Percentile','Normal'].includes(NormalOrCost)){ // if the range uses normalized values
-        for (const { model, key, value } of entries) {
-            tempResultNormalized[model] ??= {};
-            tempResultNormalized[model][key] = (value - min) / range; // Normalization of all values
-        }
-        // Filter elements according to normalized choosen range
-        filteredEntries = Object.entries(tempResultNormalized).flatMap(([model, modelMap]) =>
-            Object.entries(modelMap).map(([key, normalized]) => ({ model, key, normalized }))
-        ).filter(({ normalized }) => {
-            return InInterval == 'Inside' ? (normalized >= rangeMin && normalized <= rangeMax) : (normalized < rangeMin || normalized > rangeMax) // if the range is inside or outside
-        })
-    } else { // if the range refers to the cost value
-        for (const { model, key, value } of entries) { // here the filter has to be done in the initial map before normalization
-            if (InInterval=='Inside'){ // if the range is inside min and max values
-                if (value<rangeMin || value>rangeMax) continue // exclude this cost item if it is outside the range
-            } else { // if the range is outside
-                if (value>=rangeMin && value<=rangeMax) continue // exclude if the cost item is inside
-            }
-            tempResultNormalized[model] ??= {};
-            tempResultNormalized[model][key] = (value - min) / range // normalize the cost value if it passed the previous checks
-        }
-        filteredEntries = Object.entries(tempResultNormalized).flatMap(([model, modelMap]) =>
-            Object.entries(modelMap).map(([key, normalized]) => ({ model, key, normalized }))
-        ) // extract values in the final structure
-    }
-
-    // if no cost items respect the filters, return the function
-    if (filteredEntries.length === 0) return [{}, {}];
-
-    // Trova il minimo e massimo dei valori filtrati (per la seconda normalizzazione)
-    const filteredValues = filteredEntries.map(({ normalized }) => normalized);
-    const fMin = Math.min(...filteredValues);
-    const fMax = Math.max(...filteredValues);
     const fRange = fMax - fMin || 1;
 
     for (const { model, key, normalized } of filteredEntries) {
@@ -267,25 +270,7 @@ export function normalizeAndMapToColor (map: PerModelNumberMap, colorscale: stri
         resultNormalized[model][key] = renormalized;
         result[model] ??= {};
 
-        // Determina il colore in base al valore normalizzato finale
-        const colorRange = colorForValue(renormalized);
-        switch (colorRange) {
-            case "color_0_02":
-                result[model][key] = colorScale.find(([v]) => v === 0)?.[1] as string;
-                break;
-            case "color_02_04":
-                result[model][key] = colorScale.find(([v]) => v === 0.25)?.[1] as string;
-                break;
-            case "color_04_06":
-                result[model][key] = colorScale.find(([v]) => v === 0.5)?.[1] as string;
-                break;
-            case "color_06_08":
-                result[model][key] = colorScale.find(([v]) => v === 0.75)?.[1] as string;
-                break;
-            case "color_08_1":
-                result[model][key] = colorScale.find(([v]) => v === 1)?.[1] as string;
-                break;
-        }
+        result[model][key] = getColorForCostStyle(colorForValue(renormalized), colorscale);
     }
     return [result, resultNormalized];
 };

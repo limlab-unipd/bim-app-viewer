@@ -7,9 +7,20 @@ import * as BUIC from '@thatopen/ui-obc'
 import * as THREE from "three"
 import * as OBCF from '@thatopen/components-front'
 import { getIFCClassNamesFromCodes } from '../custom-components/ifc-code-converter'
-import { convertCurrency, convertUnits, formatNumber, formatNumber_Cost } from '../custom-components/conversion'
-import { normalizeAndMapToColor, groupIdsByNormalizedValuePerModel, getColorRangeKeyByColorValue, getNormalizedValueFromColor, getColorByColorRangeAndColorScale, noCostColor } from '../custom-components/colors'
-import Stats, { Panel } from 'stats.js'
+import { convertUnits, formatNumber, formatNumber_Cost } from '../custom-components/conversion'
+import { normalizeAndMapToColor, groupIdsByNormalizedValuePerModel, getColorRangeKeyByColorValue, getNormalizedValueFromColor, getColorByColorRangeAndColorScale, noCostColor, costColorStyles, updateCostPalette } from '../custom-components/colors'
+import { collectCostGroups, costElementKey, createCostSubtotal, finiteCost, firstCostLeaf } from '../custom-components/cost-table-totals'
+import Stats from 'stats.js'
+import { addOverlay } from '../custom-components/addOverlay'
+import { createViewerPanelLayout } from './viewer-panel-layout'
+import type { ViewerPanel } from './viewer-panel-layout'
+import { waitForCostResultPaint } from './cost-result-paint'
+import { attributeValue, createCostReader, currencyOf, mapItemsByLocalId, readElementCostRows, relatedItems } from '../custom-components/viewer-cost-data'
+import type { ElementCostRow } from '../custom-components/viewer-cost-data'
+import { parseNormalizationNumber } from '../custom-components/cost-normalization'
+import { collectCostAnalysis } from '../custom-components/cost-analysis'
+import type { CostsByModel, NormalizationFormula, NormalizedElementCostRow } from '../custom-components/cost-analysis'
+import type { NormalizationParameter } from '../custom-components/cost-normalization'
 
 // These constants: 
 // - are fundamental for the whole viewer to identify different IfcCostItem and IfcCostValue instances in the IFC model;
@@ -18,12 +29,24 @@ import Stats, { Panel } from 'stats.js'
 // - define the labels used in the ifc file to identify the different instances of IfcCostItem and IfcCostValue;
 // - must be written in UPPPER CASE so the code automatically avoids problems with different capitalizations in the ifc files;
 // - must be paid attention to their spelling, included special or space charecters
-const IfcFileLabel_CostAssignment = 'COST ASSIGNMENT' // PredefinedType value of IfcCostItem related (through IfcRelAssignsToControl) to model elements
+const IfcFileLabel_CostAssignment = 'COST ASSIGNMENT' // ObjectType value of IfcCostItem related (through IfcRelAssignsToControl) to model elements
 const IfcFileLabel_TotalCost = 'TOTAL COST' // Category attribute value of IfcCostValue inserted within IfcCostItem instances
 const IfcFileLabel_UnitCost = 'UNIT COST' // Category attribute value of IfcCostValue insert within IfcCostValue instances of total cost
 const IfcFileLabel_PriceAnalysis_Material = 'MATERIAL' // Category attribute value of IfcCostValue insert within IfcCostValue instances of unit cost for materials resource
 const IfcFileLabel_PriceAnalysis_Labor = 'LABOR' // Category attribute value of IfcCostValue insert within IfcCostValue instances of unit cost for labor resource
 const IfcFileLabel_PriceAnalysis_Equipment = 'EQUIPMENT' // Category attribute value of IfcCostValue insert within IfcCostValue instances of unit cost for equipment resource
+
+type ColorsByModel = Record<string, Record<string, string>>
+
+type CostAnalysisView = {
+    analysisKey: string
+    settingsKey: string
+    rangeKey: string
+    palette: string
+    scope: OBC.ModelIdMap
+    table?: BUI.Table<any>
+    updatePalette: (colors: ColorsByModel, palette: string) => void
+}
 
 export function MainViewer () {
 
@@ -40,7 +63,7 @@ export function MainViewer () {
     importedCategories.sort()
     // #endregion
     
-    const setViewer = async (devMode:boolean=false) => {
+    const setViewer = async (lifecycle: AbortSignal, devMode = false) => {
         //SETTING DEV MODE
         const devElementsVisibility = devMode ? '' : 'none' 
         //VIEWER COMPONENTS
@@ -55,6 +78,9 @@ export function MainViewer () {
         marker.threshold = 20
         
         let previousSelection: OBC.ModelIdMap
+        let modelRevision = 0
+        let cachedAnalysis: { key: string, result: Awaited<ReturnType<typeof collectCostAnalysis>> } | undefined
+        let costAnalysisView: CostAnalysisView | undefined
 
         // #region SET THREE VIEWER
         //SINGLE VIEWER
@@ -76,6 +102,7 @@ export function MainViewer () {
         //CAMERA
         world.camera = new OBC.OrthoPerspectiveCamera(components)
         await world.camera.controls.setLookAt(30,30,30,0,0,0) // convenient position for the model we will load
+        if (lifecycle.aborted) return
         // #endregion
 
         // #region COPONENTS GENERAL SETUP
@@ -169,21 +196,17 @@ export function MainViewer () {
                 absolute: true,
             },
         });
-        const workerUrl ="/Worker/worker.mjs";
-        //const workerUrl ="https://thatopen.github.io/engine_fragment/resources/worker.mjs";
-        const fetchedUrl = await fetch(workerUrl);
-        const workerBlob = await fetchedUrl.blob();
-        const workerFile = new File([workerBlob], "worker.mjs", {
-            type: "text/javascript",
-        });
-        const workerURL = URL.createObjectURL(workerFile);
-        fragments.init(workerURL);
+        if (lifecycle.aborted) return
+        fragments.init('/Worker/worker.mjs')
     
         world.camera.controls?.addEventListener("rest", () =>
             fragments.core.update(true),
         );
     
         fragments.list.onItemSet.add(({ value: model }) => {
+            modelRevision++
+            cachedAnalysis = undefined
+            costAnalysisView = undefined
             model.useCamera(world.camera.three)
             world.scene.three.add(model.object)
             fragments.core.update(true)
@@ -293,22 +316,33 @@ export function MainViewer () {
             input.click();
         }
 
-        // handle fragment files
-        const loadFragmentFile = async (path:string) => {
-            const startTime = performance.now() // Start timer
-            const modelId = path.split("/").pop()?.split(".").shift()
-            if (modelId) {
-                const file = await fetch(path)
-                const buffer = await file.arrayBuffer()
-                const model = await fragments.core.load(buffer, { modelId: modelId })
-                // model.getClippingPlanesEvent = () => {
-                //     return Array.from(world.renderer!.three.clippingPlanes) || [];
-                // };
+        const pendingModelIds = new Set<string>()
+        const loadFragmentFile = async (source: File | string) => {
+            const startTime = performance.now()
+            const filename = typeof source === 'string' ? source.split('/').pop() ?? source : source.name
+            const name = filename.replace(/\.frag$/i, '') || 'model'
+            const baseId = Object.hasOwn(Object.prototype, name) ? 'model ' + name : name
+            let modelId = baseId
+            for (let suffix = 2; fragments.list.has(modelId) || pendingModelIds.has(modelId); suffix++) {
+                modelId = baseId + ' (' + suffix + ')'
             }
-            const endTime = performance.now() // End timer
-            const loadTime = ((endTime - startTime) / 1000).toFixed(2) // seconds
-            console.log(`Fragments loaded in ${loadTime} seconds`)
-            addOverlay(BUI.html`<b><i>${modelId}</i></b> model loaded in <b>${loadTime}</b> seconds.`)
+            pendingModelIds.add(modelId)
+            try {
+                const file = typeof source === 'string' ? await fetch(source, { signal: lifecycle }) : source
+                if (file instanceof Response && !file.ok) throw new Error('HTTP ' + file.status)
+                const buffer = await file.arrayBuffer()
+                if (lifecycle.aborted) return
+                await fragments.core.load(buffer, { modelId })
+                if (lifecycle.aborted) return
+                const seconds = ((performance.now() - startTime) / 1000).toFixed(2)
+                addOverlay(BUI.html`<b>${modelId}</b> loaded in <b>${seconds}</b> seconds.`)
+            } catch (error) {
+                if (lifecycle.aborted) return
+                const message = error instanceof Error ? error.message : String(error)
+                addOverlay(BUI.html`Could not load <b>${filename}</b>. ${message}`, 'warning')
+            } finally {
+                pendingModelIds.delete(modelId)
+            }
         }
         const onFragmentsExport = async () => {
             for (const [, model] of fragments.list) {
@@ -321,27 +355,26 @@ export function MainViewer () {
                 URL.revokeObjectURL(link.href)
             }
         }
-        const onFragmentsImport = async () => {
+        const onFragmentsImport = (event: Event) => {
+            const button = event.currentTarget as BUI.Button
+            if (button.loading) return
             const input = document.createElement('input')
             input.type = 'file'
             input.multiple = true
             input.accept = '.frag'
-            const fragPaths: string[] = []
-            const fragNames: {[key:string]:string} = {}
-            input.onchange = async (event) => {
-                const files = (event.target as HTMLInputElement).files
-                if (!files) return
-                for (const file of files){
-                    const path = URL.createObjectURL(file)
-                    fragPaths.push(path)
-                    fragNames[path] = file.name.split('.')[0]
+            input.onchange = async () => {
+                const files = Array.from(input.files ?? [])
+                if (!files.length || lifecycle.aborted) return
+                button.loading = true
+                try {
+                    // Preserve file order because the first model establishes the base coordinates.
+                    for (const file of files) {
+                        if (lifecycle.aborted) break
+                        await loadFragmentFile(file)
+                    }
+                } finally {
+                    button.loading = false
                 }
-                // Promise.all loads models concurrently for faster execution.
-                await Promise.all(
-                    fragPaths.map(async (path) => {
-                        loadFragmentFile(path)
-                    }),
-                )
             }
             input.click()
         }
@@ -373,6 +406,7 @@ export function MainViewer () {
             hider.isolate(highlighter.selection.select)
         }
         const onResetVisibility = () => {
+            costAnalysisView = undefined
             hider.set(true) //show all items
             fragments.resetHighlight() //reset colors or other overrides
             highlighter.clear()
@@ -393,38 +427,59 @@ export function MainViewer () {
             const selectedItems = highlighter.selection.select
             highlighter.highlightByID('transparent', allItems, true, false, selectedItems)
         }
-        const onSetTransparencyToCostColor = async (e:Event) => {
-            const selItems = highlighter.selection.select
-            const buttonLabel = (e.target as any as BUI.Button).label
-            if (buttonLabel=='Reset'){
-                highlighter.highlightByID('color_0_02', highlighter.selection.color_0_02_transparent, false, false)
-                highlighter.highlightByID('color_02_04', highlighter.selection.color_02_04_transparent, false, false)
-                highlighter.highlightByID('color_04_06', highlighter.selection.color_04_06_transparent, false, false)
-                highlighter.highlightByID('color_06_08', highlighter.selection.color_06_08_transparent, false, false)
-                highlighter.highlightByID('color_08_1', highlighter.selection.color_08_1_transparent, false, false)    
-                highlighter.highlightByID('color_nd', highlighter.selection.color_nd_transparent, false, false)
-            } else if (buttonLabel=='Ghost') {
-                //quando aggiorneranno i pacchetti sara' da aggiornare usando come prima direttamente il parametro exclude con setItems
-                await highlighter.highlightByID('color_0_02_transparent', highlighter.selection.color_0_02, true, false)
-                await highlighter.highlightByID('color_02_04_transparent', highlighter.selection.color_02_04, true, false)
-                await highlighter.highlightByID('color_04_06_transparent', highlighter.selection.color_04_06, true, false)
-                await highlighter.highlightByID('color_06_08_transparent', highlighter.selection.color_06_08, true, false)
-                await highlighter.highlightByID('color_08_1_transparent', highlighter.selection.color_08_1, true, false)
-                await highlighter.highlightByID('color_nd_transparent', highlighter.selection.color_nd, true, false)
-
-                highlighter.highlightByID('color_0_02', OBC.ModelIdMapUtils.intersect([highlighter.selection.color_0_02_transparent,selItems]), false, false)
-                highlighter.highlightByID('color_02_04', OBC.ModelIdMapUtils.intersect([highlighter.selection.color_02_04_transparent,selItems]), false, false)
-                highlighter.highlightByID('color_04_06', OBC.ModelIdMapUtils.intersect([highlighter.selection.color_04_06_transparent,selItems]), false, false)
-                highlighter.highlightByID('color_06_08', OBC.ModelIdMapUtils.intersect([highlighter.selection.color_06_08_transparent,selItems]), false, false)
-                highlighter.highlightByID('color_08_1', OBC.ModelIdMapUtils.intersect([highlighter.selection.color_08_1_transparent,selItems]), false, false)
-                highlighter.highlightByID('color_nd', OBC.ModelIdMapUtils.intersect([highlighter.selection.color_nd_transparent,selItems]), false, false)
-            } else {
-                console.log('Analysis still not performed.')
+        const selectionGhostStyle = 'cost-selection-ghost'
+        let costGhostOpacity = 0.5
+        let selectionGhostOwner: AbortSignal | undefined
+        const setCostGhostStyles = (selected?: OBC.ModelIdMap) => {
+            const selection = highlighter.selection
+            const changes: Record<string, OBC.ModelIdMap> = {}
+            for (const solid of costColorStyles) {
+                const ghost = solid + '_transparent'
+                const all = OBC.ModelIdMapUtils.join([selection[solid] ?? {}, selection[ghost] ?? {}])
+                if (isModelIdMapEmpty(all)) continue
+                const opaque = selected ? OBC.ModelIdMapUtils.intersect([all, selected]) : all
+                if (selected) OBC.ModelIdMapUtils.remove(all, opaque)
+                changes[solid] = opaque
+                changes[ghost] = selected ? all : {}
             }
-            //console.log(highlighter.selection)
-            await highlighter.clear('select')
+            Object.assign(selection, changes)
+            return Object.keys(changes).length > 0
         }
-        
+
+        const clearSelectionGhost = () => {
+            const current = highlighter.selection[selectionGhostStyle]
+            if (!current || isModelIdMapEmpty(current)) return false
+            highlighter.selection[selectionGhostStyle] = {}
+            return true
+        }
+
+        const onSetTransparencyToCostColor = async (event: Event) => {
+            const button = event.currentTarget as BUI.Button
+            if (button.loading) return
+            const reset = button.label === 'Reset'
+            const recolored = setCostGhostStyles(reset ? undefined : highlighter.selection.select ?? {})
+            const restored = reset && clearSelectionGhost()
+            if (!recolored && !restored) return
+            selectionGhostOwner = undefined
+            button.loading = true
+            try {
+                // Clearing the selection applies all style changes together.
+                await highlighter.clear('select')
+                button.label = reset ? 'Ghost' : 'Reset'
+            } finally {
+                button.loading = false
+            }
+        }
+
+        const onGhostOpacityChange = async ({ target }: { target: BUI.NumberInput }) => {
+            costGhostOpacity = target.value
+            for (const name of [selectionGhostStyle, ...costColorStyles.map(name => name + '_transparent')]) {
+                const style = highlighter.styles.get(name)
+                if (style) style.opacity = costGhostOpacity
+            }
+            await highlighter.updateColors()
+        }
+
         const isModelIdMapEmpty = (modelIdMap: OBC.ModelIdMap): boolean => {
             return Object.values(modelIdMap).every(set => set.size === 0);
         }
@@ -447,30 +502,8 @@ export function MainViewer () {
             }
             return [...new Set(list.flat().sort())]
         }
-        let previousLayout: string = 'main'
-        const onSetLayout = ({target}: {target: BUI.Button | string}) => {
-            const btn = typeof target==='string' ? target : target.id
-            let currentLayout = floatingGrid.layout as any
-            if (!currentLayout) return
-            if (currentLayout == btn) {
-                if (btn == 'world') {
-                    floatingGrid.layout = previousLayout as any
-                } else {
-                    floatingGrid.layout = "main" as any
-                }
-            } else if (currentLayout == 'main') {
-                floatingGrid.layout = btn as any
-            } else {
-                if (btn == 'world') {
-                    floatingGrid.layout = 'world' as any
-                    previousLayout = currentLayout
-                } else {
-                    if (currentLayout == 'world') {
-                        currentLayout = ''
-                    }
-                    currentLayout.includes(btn) ? floatingGrid.layout = currentLayout.replace(btn, "") : floatingGrid.layout = currentLayout + btn as any
-                }
-            }
+        const onTogglePanel = (event: Event) => {
+            panelLayout.toggle((event.currentTarget as BUI.Button).id as ViewerPanel)
         }
         const onExpandTable = (e: Event, table:BUI.Table<any>) => {
             const button = e.target as BUI.Button;
@@ -479,40 +512,122 @@ export function MainViewer () {
             button.icon = table.expanded ? "si:expand-less-fill" : "si:expand-more-fill";
         }
         
-        const onSortDynamicTable = ( //funziona sia per total che resource cost
-            table:BUI.Table<any>,
-            field:string,
-            ascending:boolean=true,
-            totalOrResourceCostPerGroupedTable: {[group: string]: {cost?: number, resourceCost?: number, normalizedCost?: number | null}},
-            totalOrResource:string='total'
+        const displayAmount = (value: unknown, suffix = '', digits = 2) => {
+            if (typeof value !== 'number' || !Number.isFinite(value)) return 'nd'
+            const number = digits === 2 ? formatNumber_Cost(value) : String(Number(value.toFixed(digits)))
+            return suffix ? number + ' ' + suffix : number
+        }
+        const unitCostLabel = (value: unknown, currency = '', unit = '') =>
+            displayAmount(value, [currency, unit].filter(Boolean).join('/'))
+        const isParentRow = (group: { data: { children?: readonly unknown[], _isComputedGroup?: boolean } }) =>
+            Boolean(group.data._isComputedGroup || group.data.children?.length)
+        const subtotalCost = createCostSubtotal('Cost')
+        const subtotalResourceCost = createCostSubtotal('ResourceCost')
+        const subtotalNormalizedCost = createCostSubtotal('NormalizedCost')
+        const formatSubtotal = (totals: ReadonlyMap<string, number> | null) =>
+            totals?.size ? [...totals].map(([currency, value]) => displayAmount(value, currency)).join(' / ') : 'nd'
+
+        const renderCostCell = (
+            value: unknown,
+            row: { Currency?: string, ElementName?: string },
+            group: { data: BUI.TableGroupData<any> },
+            subtotal: ReturnType<typeof createCostSubtotal>,
+            colors?: ColorsByModel,
         ) => {
-            function parseValue(value: string | number): number | string {
-                const normalizedValue = String(value ?? '')
-                const valueParts = normalizedValue.split(' ')
-                const numericPart = valueParts.length > 1 ? valueParts.slice(0, -1).join('') : valueParts[0]
-                const parsed = Number(numericPart)
-                if (!isNaN(parsed) && numericPart) { return parsed }
-                return normalizedValue.toLowerCase()
+            if (!isParentRow(group)) return displayAmount(value, row.Currency)
+            const total = formatSubtotal(subtotal(group.data))
+            if (!colors || !row.ElementName) return total
+            const item = firstCostLeaf(group.data)
+            const color = colors[item.Model]?.[item.ItemId] ?? noCostColor
+            return BUI.html`
+                <div style="display:flex; gap:1rem; align-items:center; min-width:100%">
+                    <div style="height:1rem; width:1rem; margin-left:2rem; border-radius:5px; background-color:${color}"></div>
+                    <bim-label>${total}</bim-label>
+                </div>
+            `
+        }
+        const renderCostElement = (value: string, group: { data: BUI.TableGroupData<any> }) => {
+            const { Model, ItemId, ElementName } = firstCostLeaf(group.data)
+            if (!Model || typeof ItemId !== 'number') return value
+            const selection: OBC.ModelIdMap = { [Model]: new Set([ItemId]) }
+            return BUI.html`
+                <bim-label
+                    tooltip-text=${`${Model} ? #${ItemId}`}
+                    @click=${async () => {
+                        await highlighter.highlightByID('select', selection, false, true)
+                        const [guid] = await fragments.modelIdMapToGuids(selection)
+                        if (guid) await navigator.clipboard.writeText(guid)
+                    }}
+                    @mouseover=${({target}: {target: BUI.Label}) => { target.style.color = 'rgba(36, 241, 234, 1)' }}
+                    @mouseleave=${({target}: {target: BUI.Label}) => { target.style.removeProperty('color') }}
+                >${ElementName}</bim-label>
+            `
+        }
+
+        const createCostChart = <Row extends { Model: string, ItemId: number },>(
+            rows: readonly Row[],
+            dataset: string,
+            amountOf: (row: Row) => unknown,
+            groupBy: (row: Row) => string,
+            title: string,
+            { rangePalette, showCount = false, elementLabel }: {
+                rangePalette?: string
+                showCount?: boolean
+                elementLabel?: (row: Row) => string
+            } = {},
+        ) => {
+            const groups = [...collectCostGroups(rows, groupBy, amountOf)]
+            const elementNames = new Map<string, number>()
+            if (elementLabel) {
+                for (const [, { first }] of groups) {
+                    const name = elementLabel(first)
+                    elementNames.set(name, (elementNames.get(name) ?? 0) + 1)
+                }
+            }
+            if (rangePalette) {
+                const order = (color: string) => color === 'nd' ? -1 : getNormalizedValueFromColor(color, rangePalette) ?? 0
+                groups.sort(([first], [second]) => order(second) - order(first))
+            }
+            const palette = rangePalette ? groups.map(([color]) => color === 'nd' ? noCostColor : color) : []
+            const defaultColors = ['rgb(200, 200, 200)', 'rgb(138, 138, 138)']
+            chartPrimary.colors = palette.length === 1 ? [palette[0], palette[0]] : palette.length ? palette : defaultColors
+            chartPrimary.transparentBackground = true
+            chartPrimary.borderColor = rangePalette ? 'rgba(0, 0, 0, 0.1)' : 'rgba(0, 0, 0, 0.1)'
+            chartPrimary.label = title
+            setChartPrimaryLabelsVisible(chartPrimaryLabelsVisible)
+            chartPrimary.inputData = {
+                labels: groups.map(([key, { first, cost }]) => {
+                    let label = rangePalette && key !== 'nd' ? getColorRangeKeyByColorValue(key)?.slice(3) ?? key : key
+                    if (elementLabel) {
+                        label = elementLabel(first)
+                        if ((elementNames.get(label) ?? 0) > 1) label += ` (${first.Model} #${first.ItemId})`
+                    }
+                    return cost === null && label !== 'nd' ? label + ' (nd)' : label
+                }),
+                datasets: {
+                    [dataset]: groups.map(([, { cost }]) => ({
+                        value: cost === null ? Number.NaN : Number(cost.toFixed(2)),
+                    })),
+                    ...(showCount ? { NumberOfItems: groups.map(([, group]) => ({ value: group.elements.size })) } : {}),
+                },
+            }
+        }
+
+        const onSortDynamicTable = (table: BUI.Table<any>, field: string, ascending = true, resource = false) => {
+            function parseValue(value: unknown): number | string {
+                return typeof value === 'number' ? value : String(value ?? '').toLowerCase()
             }
 
             function getSortSourceValue(row: BUI.TableGroupData<any>) {
-                const sortField = field === 'Cost' // se field = Cost sceglie tra total or resource; NormalizedCost resta la sua colonna
-                    ? totalOrResource === 'total' ? 'Cost' : 'ResourceCost'
-                    : field
-                if ((field === 'Cost' || field === 'NormalizedCost') && row.children?.length) {
-                    const groupKey =
-                        row.data.ElementName ||
-                        row.data.ResourceName ||
-                        row.data.CostItemName ||
-                        row.data.ElementIfcClass
-                    if (groupKey && totalOrResourceCostPerGroupedTable[groupKey]) {
-                        const groupedCost = totalOrResourceCostPerGroupedTable[groupKey]
-                        if (field === 'NormalizedCost') {
-                            return groupedCost.normalizedCost === null ? 'nd' : groupedCost.normalizedCost ?? ''
-                        }
-                        return groupedCost.cost ?? groupedCost.resourceCost ?? ''
-                    }
+                const sortField = field === 'Cost' && resource ? 'ResourceCost' : field
+                const subtotal = sortField === 'Cost' ? subtotalCost
+                    : sortField === 'ResourceCost' ? subtotalResourceCost
+                    : sortField === 'NormalizedCost' ? subtotalNormalizedCost : undefined
+                if (row.children?.length && subtotal) {
+                    const totals = subtotal(row)
+                    return totals?.size === 1 ? totals.values().next().value ?? 'nd' : formatSubtotal(totals)
                 }
+                if (sortField === 'ElementName' && row.data.ElementName) return firstCostLeaf(row).ElementName
                 if ([sortbyTotalCostDropdown_optionOne.label, sortbyResourceDropdown_optionOne.label].includes(`${sortField}Range`) && row.data[sortField] == '') {
                     return row.data[`${sortField}Range`] ?? ''
                 }
@@ -561,8 +676,9 @@ export function MainViewer () {
         const multipleValuesSearchOriginalData = new WeakMap<BUI.Table<any>, BUI.TableGroupData<any>[]>()
         const multipleValuesSearchFilteredTables = new WeakSet<BUI.Table<any>>()
         const onMultipleValuesSearch = (e: Event, table:BUI.Table<any>) => {
-            const input = e.target as BUI.TextInput
-            const searchString = input.value.trim()
+            applyMultipleValuesSearch((e.target as BUI.TextInput).value.trim(), table)
+        }
+        const applyMultipleValuesSearch = (searchString: string, table: BUI.Table<any>) => {
             const restoreOriginalData = () => {
                 if (!multipleValuesSearchFilteredTables.has(table)) return
                 const originalData = multipleValuesSearchOriginalData.get(table)
@@ -636,7 +752,14 @@ export function MainViewer () {
             table.data = filterRows(originalData)
             multipleValuesSearchFilteredTables.add(table)
         }
+        let costPanel = new AbortController()
+        lifecycle.addEventListener('abort', () => costPanel.abort(), { once: true })
         const onClearPanel = (panel: BUI.Panel, title:string='Void Panel') => {
+            if (panel === panelDown) {
+                costAnalysisView = undefined
+                costPanel.abort()
+                costPanel = new AbortController()
+            }
             panel.innerHTML = ''
             panel.label = title
         }
@@ -660,640 +783,446 @@ export function MainViewer () {
             link.href = world.renderer.three.domElement.toDataURL();
             link.click();
         }
-        const addOverlay = (sentence:BUI.TemplateResult=BUI.html`Overlay <b>example</b>`) => {
-            const overlay = document.getElementById("overlay");
-            if (overlay) {
-                const label = BUI.Component.create<HTMLDivElement>(() => {
-                    return BUI.html`
-                    <div style="text-align:center; padding:10px; background:rgba(0,0,0,0.2); border-radius: 10px; margin: 5px">
-                        ${sentence}
-                    </div>`
+        const readNormalizationParameter = (kind: string, secondary = false): NormalizationParameter => {
+            switch (kind) {
+                case 'Volume': return { kind }
+                case 'Number': {
+                    const input = secondary ? normalizationThenByNumber : normalizationNumber
+                    return { kind, value: parseNormalizationNumber(input.value) }
+                }
+                case 'Attribute': {
+                    const input = secondary ? normalizationThenByAttributeName : normalizationAttributeName
+                    return { kind, name: String(input.value ?? '') }
+                }
+                case 'Property': {
+                    const set = secondary ? normalizationThenByPSetName : normalizationPSetName
+                    const property = secondary ? normalizationThenByPropertyName : normalizationPropertyName
+                    const choice = secondary ? normalizationThenByPropertyChoiceButton : normalizationPropertyChoiceButton
+                    return { kind, source: choice.label ?? '', setName: String(set.value ?? ''), name: String(property.value ?? '') }
+                }
+                default: return { kind: 'None' }
+            }
+        }
+
+        const applyAnalysisHighlights = (apply: () => Promise<void>) => {
+            const autoUpdate = highlighter.config.autoUpdateFragments
+            // The final scene refresh runs after the highlight requests have settled.
+            highlighter.config.autoUpdateFragments = false
+            try {
+                return apply()
+            } finally {
+                highlighter.config.autoUpdateFragments = autoUpdate
+            }
+        }
+
+        const refreshCostScene = async (isCurrent: () => boolean) => {
+            if (!isCurrent()) return
+            if (fragments.list.size) {
+                const core = fragments.core
+                const previousRate = core.settings.maxUpdateRate
+                let refresh: Promise<void>
+                // Even update(true) is rate-limited. Bypass that limit for this call only.
+                core.settings.maxUpdateRate = 0
+                try {
+                    refresh = core.update(true)
+                } finally {
+                    core.settings.maxUpdateRate = previousRate
+                }
+                try {
+                    await refresh
+                } catch (error) {
+                    if (isCurrent()) throw error
+                }
+            }
+            const renderer = world.renderer
+            if (isCurrent() && renderer) {
+                renderer.needsUpdate = true
+                renderer.update()
+            }
+        }
+
+        const geometryIds = new WeakMap<FRAGS.FragmentsModel, Promise<number[]>>()
+        const getModelGeometryIds = (model: FRAGS.FragmentsModel) => {
+            let ids = geometryIds.get(model)
+            if (!ids) {
+                ids = model.getItemsIdsWithGeometry().catch(error => {
+                    geometryIds.delete(model)
+                    throw error
                 })
-                overlay.appendChild(label)
-                setTimeout(() => {
-                    label.style.display = "none";
-                }, 4000); // Nasconde dopo 4 secondi
+                geometryIds.set(model, ids)
             }
+            return ids
         }
-        const getPropertyValueForNormalization = async (itemData: FRAGS.ItemData, pSetName: string, propertyName: string, model:string, propertyChoice: string): Promise<number | undefined> => {
-            if (propertyChoice == 'Instance') {
-                return getPsetPropertyValueInstance(itemData, pSetName, propertyName)
-            } else if (propertyChoice == 'Type') {
-                return await getPsetPropertyValueType(itemData, pSetName, propertyName, model)
-            } else if (propertyChoice == 'Quantity') {
-                return getQtoPropertyValueInstance(itemData, 'BaseQuantities', propertyName)
-            }
-        }
-        const getPsetPropertyValueInstance = (itemData: FRAGS.ItemData, pSetName: string, propertyName: string): number | undefined => {
-            const definitions = (itemData as any).IsDefinedBy
-            if (!Array.isArray(definitions)) return
-            for (const definition of definitions) {
-                if (!definition.HasProperties) continue
-                if ((definition.Name as FRAGS.ItemAttribute)?.value !== pSetName) continue
-                for (const propertyData of Object.values(definition.HasProperties) as any[]) {
-                    if ((propertyData.Name as FRAGS.ItemAttribute)?.value !== propertyName) continue
-                    const value = (propertyData.NominalValue as FRAGS.ItemAttribute | undefined)?.value
-                    return typeof value === 'number' ? value : Number(value)
+
+        const applySelectionGhost = async (selected: OBC.ModelIdMap | undefined, signal: AbortSignal) => {
+            const recolored = setCostGhostStyles(selected)
+            const restored = (!selected || recolored) && clearSelectionGhost()
+            try {
+                if (selected && !recolored) {
+                    const geometry = await Promise.all([...fragments.list].map(async ([modelId, model]) =>
+                        [modelId, model, await getModelGeometryIds(model)] as const,
+                    ))
+                    if (signal.aborted) return false
+                    const alreadyStyled = OBC.ModelIdMapUtils.join(Object.entries(highlighter.selection)
+                        .filter(([name]) => name !== 'select' && name !== selectionGhostStyle).map(([, ids]) => ids))
+                    const ghostItems: OBC.ModelIdMap = {}
+                    for (const [modelId, model, ids] of geometry) {
+                        if (fragments.list.get(modelId) !== model) continue
+                        ghostItems[modelId] = new Set(ids.filter(id => !selected[modelId]?.has(id) && !alreadyStyled[modelId]?.has(id)))
+                    }
+                    const transparent = highlighter.styles.get('transparent')
+                    if (transparent) {
+                        highlighter.styles.set(selectionGhostStyle, { ...transparent, opacity: costGhostOpacity })
+                        highlighter.selection[selectionGhostStyle] = ghostItems
+                    }
+                }
+            } finally {
+                if (!signal.aborted && (selected || recolored || restored)) {
+                    // The filter and Ghost styles use a copy of the IDs.
+                    await applyAnalysisHighlights(() => selected ? highlighter.clear('select') : highlighter.updateColors())
+                    await refreshCostScene(() => !signal.aborted)
                 }
             }
+            return Boolean(selected)
         }
-        const getPsetPropertyValueType = async (itemData: FRAGS.ItemData, pSetName: string, propertyName: string, modelId: string): Promise<number | undefined> => {
-            const definitions = (itemData as any).IsTypedBy
-            if (!Array.isArray(definitions)) return
-            const itemDataEntryType = definitions[0] as FRAGS.ItemData
-            const itemDataEntryTypePsetList = itemDataEntryType.HasPropertySets as FRAGS.ItemData[]
-            if (!itemDataEntryTypePsetList) return
-            for (const relItemData of itemDataEntryTypePsetList) {
-                const pSetDataTemp = await fragments.getData({[modelId]:new Set<number>([(relItemData._localId as FRAGS.ItemAttribute).value])}, {attributesDefault:true, relations: {'HasProperties': { attributes: true, relations: false }}})
-                const definition = pSetDataTemp[modelId][0] as FRAGS.ItemData
-                if (!definition.HasProperties) continue
-                if ((definition.Name as FRAGS.ItemAttribute)?.value !== pSetName) continue
-                for (const propertyData of Object.values(definition.HasProperties) as any[]) {
-                    if ((propertyData.Name as FRAGS.ItemAttribute)?.value !== propertyName) continue
-                    const value = (propertyData.NominalValue as FRAGS.ItemAttribute | undefined)?.value
-                    return typeof value === 'number' ? value : Number(value)
+
+        const createCostSelectionFilter = <Row extends BUI.TableRowData & { Model: string, ItemId: number },>(
+            table: BUI.Table<Row>,
+            rows: { data: Row }[],
+            subtotal: ReturnType<typeof createCostSubtotal>,
+            updateChart: (visible: Row[]) => void,
+            signal: AbortSignal,
+        ) => {
+            let search = ''
+            const total = BUI.Component.create<BUI.Label>(() => BUI.html`
+                <bim-label style="font-size:var(--bim-ui_size-sm); border-top:1px solid var(--bim-ui_bg-contrast-20); padding-left:0.5rem"></bim-label>
+            `)
+            const updateTotal = (visible: { data: Row }[]) => {
+                total.textContent = 'TOTAL: ' + formatSubtotal(subtotal({ data: {}, children: visible }))
+            }
+            updateTotal(rows)
+            signal.addEventListener('abort', () => {
+                if (selectionGhostOwner !== signal || lifecycle.aborted) return
+                selectionGhostOwner = undefined
+                const recolored = setCostGhostStyles()
+                const restored = clearSelectionGhost()
+                if (recolored || restored) void highlighter.updateColors()
+            }, { once: true })
+
+            const onFilter = async (event: Event) => {
+                const button = event.currentTarget as BUI.Button
+                const ghostButton = panelDown.querySelector<BUI.Button>('#ghost-mode')
+                if (button.loading || ghostButton?.loading || signal.aborted) return
+                const current = highlighter.selection.select ?? {}
+                const selected = isModelIdMapEmpty(current) ? undefined : OBC.ModelIdMapUtils.clone(current)
+                const visible = selected ? rows.filter(({ data }) => selected[data.Model]?.has(data.ItemId)) : rows
+                multipleValuesSearchFilteredTables.delete(table)
+                table.data = visible
+                applyMultipleValuesSearch(search, table)
+                updateTotal(visible)
+                updateChart(visible.map(row => row.data))
+                button.loading = true
+                if (ghostButton) ghostButton.loading = true
+                selectionGhostOwner = selected ? signal : undefined
+                try {
+                    const active = await applySelectionGhost(selected, signal)
+                    if (ghostButton && !signal.aborted) ghostButton.label = active ? 'Reset' : 'Ghost'
+                } catch (error) {
+                    if (signal.aborted) return
+                    console.error('Could not apply Ghost mode', error)
+                    addOverlay(BUI.html`Could not apply Ghost mode to the selection.`, 'warning')
+                } finally {
+                    button.loading = false
+                    if (ghostButton) ghostButton.loading = false
                 }
             }
-        }
-        const getQtoPropertyValueInstance = (itemData: FRAGS.ItemData, qtoName: string, propertyName: string): number | undefined => {
-            const definitions = (itemData as any).IsDefinedBy
-            if (!Array.isArray(definitions)) return
-            for (const definition of definitions) {
-                if (!definition.Quantities) continue
-                if ((definition.Name as FRAGS.ItemAttribute)?.value !== qtoName) continue
-                for (const propertyData of Object.values(definition.Quantities) as any[]) {
-                    if ((propertyData.Name as FRAGS.ItemAttribute)?.value !== propertyName) continue
-                    const category = propertyData._category.value as string
-                    const property = category.replace('IFCQUANTITY','').toLocaleLowerCase()
-                    const attributeName = property.charAt(0).toUpperCase() + property.slice(1) + 'Value'
-                    const value = (propertyData[attributeName] as FRAGS.ItemAttribute | undefined)?.value
-                    return typeof value === 'number' ? value : Number(value)
-                }
+            const onSearch = (event: Event) => {
+                search = (event.target as BUI.TextInput).value.trim()
+                applyMultipleValuesSearch(search, table)
             }
+            return { total, onFilter, onSearch }
+        }
+
+        const applyCostColors = async (
+            normalized: Record<string, Record<string, number>>,
+            costs: CostsByModel,
+            scale: string,
+            signal: AbortSignal,
+        ) => {
+            const geometry = await Promise.all(Object.keys(costs).map(async modelId => {
+                const model = fragments.list.get(modelId)
+                if (!model) return { modelId, model, ids: undefined }
+                try {
+                    return { modelId, model, ids: await getModelGeometryIds(model) }
+                } catch (error) {
+                    if (signal.aborted || fragments.list.get(modelId) !== model) return { modelId, model, ids: undefined }
+                    throw error
+                }
+            }))
+            if (signal.aborted) return
+            const groups = groupIdsByNormalizedValuePerModel(components, normalized, costs, scale)
+            await applyAnalysisHighlights(() => highlighter.clear())
+            if (signal.aborted) return
+
+            const styleMaps: Record<string, OBC.ModelIdMap> = { transparent: {} }
+            for (const { modelId, model, ids } of geometry) {
+                if (!ids || fragments.list.get(modelId) !== model) continue
+                const transparent = new Set(ids)
+                for (const [style, members] of Object.entries(groups[modelId])) {
+                    if (!members.length) continue
+                    const group = new Set(members.map(Number))
+                    for (const id of group) transparent.delete(id)
+                    const byModel = styleMaps[style] ??= {}
+                    byModel[modelId] = group
+                }
+                styleMaps.transparent[modelId] = transparent
+            }
+            // The maps are mutually exclusive, so the highlighter can apply them in one pass.
+            Object.assign(highlighter.selection, styleMaps)
+            await applyAnalysisHighlights(() => highlighter.updateColors())
         }
         // #endregion
 
-        let groupBy_CostRange_Btn: BUI.Button
 
-        const onColorByCost = async ({target}: {target: BUI.Button | string}) => {
-            const startTime_tot = performance.now(); // Start timer
-            let btn = typeof target === 'string' ? target : target.label //read if the clicked button is "color" or "select"
-            if (btn && ['COLOR','Color', 'color'].includes(btn)) {
-                btn = 'Color'
-            } else if (btn && ['SELECT','Select', 'select'].includes(btn)) {
-                btn = 'Select'
+        let costRequest = 0
+        let selectionRequest = 0
+        let selectingAnalysis = 0
+        const onColorByCost = async (event: Event) => {
+            const handlerStart = performance.now()
+            const startTime_tot = event.timeStamp > 0 && event.timeStamp <= handlerStart ? event.timeStamp : handlerStart
+            const selectOnly = (event.currentTarget as BUI.Button).label?.toUpperCase() === 'SELECT'
+            const resource = resourcesDropdown.value[0] ?? IfcFileLabel_TotalCost
+            const availableClasses = importedCategories.filter(category => category !== 'ALL IFC CLASSES')
+            const selectedClasses = categoriesDropdown.value.includes('ALL IFC CLASSES')
+                ? availableClasses : categoriesDropdown.value
+            const exclude = includeExcludeIfcClasses.label === 'Exclude'
+            const category = exclude ? availableClasses.filter(name => !selectedClasses.includes(name))
+                : selectedClasses.length ? selectedClasses : availableClasses
+            const parameterAt = (slot: BUI.Button) => slot.label === 'NP2'
+                ? readNormalizationParameter(normalizationThenByDropdown.value[0] ?? 'None', true)
+                : readNormalizationParameter(normalizationDropdown.value[0] ?? 'None')
+            const first: NormalizationParameter = normalizationParametersCheckbox.checked
+                ? parameterAt(normalizationFormula_ParameterOne)
+                : { kind: 'None' }
+            const second = first.kind === 'None' ? { kind: 'None' } as const : parameterAt(normalizationFormula_ParameterTwo)
+            const normalized = first.kind !== 'None'
+            if ([first, second].some(parameter => parameter.kind === 'Number' && parameter.value === undefined)) {
+                addOverlay(BUI.html`Enter a valid number for the cost normalization formula.`, 'warning')
+                return
             }
-            let [resource] = resourcesDropdown.value //read the value of the resource dropdown menu (single choice)
-            const availableIfcClasses = importedCategories.filter(category => category != 'ALL IFC CLASSES')
-            const selectedIfcClasses = categoriesDropdown.value.includes('ALL IFC CLASSES') ? availableIfcClasses : categoriesDropdown.value //read the value of category dropdown menu, list is kept because multiple choices are accepted
-            const excludeIfcClasses = includeExcludeIfcClasses.label == 'Exclude'
-            let category = excludeIfcClasses
-                ? availableIfcClasses.filter(category => !selectedIfcClasses.includes(category))
-                : selectedIfcClasses
-            const [normalization] = normalizationDropdown.value && normalizationDropdown.value.length > 0 ? normalizationDropdown.value : ['None'] //read the value of normalization by button (single choice)
-            const [normalizationThenBy] = normalizationThenByDropdown.value && normalizationThenByDropdown.value.length > 0 ? normalizationThenByDropdown.value : ['None'] //read the value of normalization by button (single choice)
-            const [normalizationOperatorOne] = normalizationFormula_OperatorOne.icon == 'mdi:divide' ? ['Divide'] :  ['Multiply']
-            const [normalizationOperatorTwo] = normalizationFormula_OperatorTwo.icon == 'mdi:divide' ? ['Divide'] : ['Multiply']
-            const [colorscale] = colorScaleDropdown.value ? colorScaleDropdown.value : 'gnylrd'
+            const formula: NormalizationFormula = {
+                first, second,
+                operatorOne: normalizationFormula_OperatorOne.icon === 'mdi:divide' ? 'Divide' : 'Multiply',
+                operatorTwo: second.kind === 'None' ? undefined
+                    : normalizationFormula_OperatorTwo.icon === 'mdi:divide' ? 'Divide' : 'Multiply',
+            }
+            const request = selectOnly ? ++selectionRequest : ++costRequest
+            const issues = new Set<string>()
+            const report = (message: string) => issues.add(message)
+            const readCostData = createCostReader(fragments, report)
+            const colorscale = colorScaleDropdown.value[0] ?? 'gnylrd'
             const rangeMin = rangeInputMin.value
             const rangeMax = rangeInputMax.value
             const rangeIntervalInOut = rangeInterval.label
             const rangeNormalOrCost = rangeCost.label
             const limitSelection = limitToSelection.checked
             const removeNulls = removeNullValues.checked
-            const limitToCostItemNameList = limitToCostItemName.value ? limitToCostItemName.value.split(',').map(s => s.trim()) : []
-            // Only numbers determine the color scale; this does not change the analysis maps.
-            const numericCostsForColorScale = (costsByModel: {[model:string]:{[itemId:number]:number | null}}) => {
-                const numericCostsByModel: {[model:string]:{[itemId:number]:number}} = {}
-                for (const [model, costs] of Object.entries(costsByModel)) {
-                    numericCostsByModel[model] = {}
-                    for (const [itemId, cost] of Object.entries(costs)) {
-                        if (cost !== null) numericCostsByModel[model][Number(itemId)] = cost
-                    }
-                }
-                return numericCostsByModel
-            }
+            const names = new Set((limitToCostItemName.value ?? '').split(',').map(name => name.trim()).filter(Boolean))
+            const numericCostsForColorScale = (costsByModel: CostsByModel) => Object.fromEntries(
+                Object.entries(costsByModel).map(([model, costs]) =>
+                    [model, Object.fromEntries(Object.entries(costs).filter((entry): entry is [string, number] => entry[1] !== null))],
+                ),
+            )
 
-            resource = resource == undefined ? IfcFileLabel_TotalCost : resource //if any resource selected use TotalCost as default
-            category = category.length == 0 && !excludeIfcClasses ? availableIfcClasses : category  //if any category selected use all categories as default
-            
-            if (!resource || !category) {
-                updateCountLabel({countItems:0, countCostItems:0, countResources:0})
-                return //if one of the two is not selected return the function (nothing will be done)
-            }
-            
-            if (btn == 'Color'){
-                updateCountLabel({countItems:'loading...', countCostItems:'loading...', countResources:'loading...'})
-                onClearPanel(panelDown) //clear down panel
-                onClearPanel(panelRight)
-                panelDown.appendChild(loadingLabel)
-                resource!=IfcFileLabel_TotalCost ? panelDown.label = `${resource} Resource Cost` : panelDown.label = 'Elements Total Cost' //change the title of the panel
-                const gridLayout = floatingGrid.layout as any //change the grid layout
-                if (!gridLayout.includes('down')){
-                    onSetLayout({target:'down'})
-                }
-            }
-
-            //step 1: find all cost items ids related to all object of the selected category
-            //here query is only created
-            finder.create('COSTITEM_REL_CATEGORY', [
-                {
-                    categories: [/COSTITEM/],
-                    relation: { 
-                        name: "Controls",
-                        query: {
-                            categories: Array.isArray(category) ? category.map(c => new RegExp(`^${c}$`)) : [new RegExp(`^${category}$`)]
-                        }
-                    }
-                },
+            const revision = modelRevision
+            const settingsKey = JSON.stringify([
+                revision, resource, limitSelection ? [] : [...category].sort(),
+                normalized ? formula : null, Boolean(limitSelection), normalized && Boolean(removeNulls),
+                [...names].sort(),
             ])
-            finder.create('COSTITEM_REL_CATEGORY_CODE', [
-                {
-                    categories: [/COSTITEM/],
-                    attributes: {
-                        queries: [{
-                            name: /^Name$/,
-                            value: limitToCostItemNameList.map(v => new RegExp(`^${v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`))
-                        }]
+            const rangeKey = JSON.stringify([rangeMin, rangeMax, rangeIntervalInOut, rangeNormalOrCost])
+            const currentView = costAnalysisView
+            const displayChanged = currentView && (currentView.rangeKey !== rangeKey || currentView.palette !== colorscale)
+            const selected = highlighter.selection.select ?? {}
+            const scope = !limitSelection ? {} : OBC.ModelIdMapUtils.clone(
+                !selectOnly && displayChanged && currentView.settingsKey === settingsKey && isModelIdMapEmpty(selected)
+                    ? currentView.scope : selected,
+            )
+            const analysisKey = JSON.stringify([settingsKey, Object.keys(scope).sort()
+                .map(model => [model, [...scope[model]].sort((a, b) => a - b)])])
+            const cached = cachedAnalysis?.key === analysisKey ? cachedAnalysis.result : undefined
+            const isPresentationUpdate = Boolean(cached && currentView?.analysisKey === analysisKey && displayChanged)
+            const reportColorResult = async (table?: BUI.Table<any>) => {
+                if (selectOnly) return
+                const signal = costPanel.signal
+                const isCurrent = () =>
+                    request === costRequest && revision === modelRevision && !signal.aborted && !lifecycle.aborted
+                await refreshCostScene(isCurrent)
+                const end = await waitForCostResultPaint(panelDown, table, chartPrimary, isCurrent)
+                if (end === undefined) return
+                const seconds = ((end - startTime_tot) / 1000).toFixed(2)
+                const action = isPresentationUpdate ? 'updated' : 'completed'
+                addOverlay(BUI.html`Cost Analysis ${action} in <b>${seconds}</b> seconds.`)
+            }
+            const getColors = (costs: CostsByModel) => normalizeAndMapToColor(
+                numericCostsForColorScale(costs), colorscale, rangeMin, rangeMax, rangeIntervalInOut, rangeNormalOrCost,
+            )
+
+            try {
+                if (!selectOnly && cached && currentView?.analysisKey === analysisKey
+                    && currentView.rangeKey === rangeKey && currentView.palette !== colorscale) {
+                    const [colors] = getColors(cached.costs)
+                    updateCostPalette(highlighter, colorscale)
+                    currentView.palette = colorscale
+                    currentView.updatePalette(colors, colorscale)
+                    panelLayout.show('down')
+                    await applyAnalysisHighlights(() => highlighter.updateColors())
+                    await reportColorResult(currentView.table)
+                    return
+                }
+
+                if (!selectOnly) {
+                    updateCountLabel({ countItems: 'loading...', countCostItems: 'loading...', countResources: 'loading...' })
+                    const title = resource === IfcFileLabel_TotalCost ? 'Elements Total Cost' : resource + ' Resource Cost'
+                    onClearPanel(panelDown, title)
+                    if (currentView?.settingsKey !== settingsKey) onClearPanel(panelRight)
+                    panelDown.appendChild(loadingLabel)
+                    panelLayout.show('down')
+                }
+
+                const signal = selectOnly ? lifecycle : costPanel.signal
+                const canceled = () => signal.aborted || revision !== modelRevision
+                    || request !== (selectOnly ? selectionRequest : costRequest)
+                let resultTable: BUI.Table<any> | undefined
+                const setView = (table: BUI.Table<any> | undefined, updatePalette: CostAnalysisView['updatePalette']) => {
+                    if (canceled()) return
+                    resultTable = table
+                    costAnalysisView = { analysisKey, settingsKey, rangeKey, palette: colorscale, scope, table, updatePalette }
+                }
+
+                const allClasses = category.length === availableClasses.length
+                const findCostItems = async () => {
+                    let found: OBC.ModelIdMap = {}
+                    if (limitSelection || allClasses) {
+                        const modelEntries = limitSelection ? Object.keys(scope) : [...fragments.list.keys()]
+                        for (const modelId of modelEntries) {
+                            if (canceled()) break
+                            const model = fragments.list.get(modelId)
+                            const reader = readCostData(modelId)
+                            const ids = scope[modelId]
+                            if (!model || !reader || (limitSelection && !ids?.size)) continue
+                            const costIds = (await model.getItemsOfCategories([/^IFCCOSTITEM$/])).IFCCOSTITEM ?? []
+                            if (!limitSelection) {
+                                found[modelId] = new Set(costIds)
+                                continue
+                            }
+                            const candidates = new Set(costIds)
+                            const relations = await reader.readRelations([...ids])
+                            const assigned = new Set<number>()
+                            for (const { data } of relations.values()) {
+                                for (const id of data.HasAssignments ?? []) {
+                                    if (candidates.has(id)) assigned.add(id)
+                                }
+                            }
+                            found[modelId] = assigned
+                        }
+                    } else if (category.length) {
+                        const query = finder.create('COSTITEM_REL_CATEGORY', [{
+                            categories: [/^IFCCOSTITEM$/],
+                            relation: { name: 'Controls', query: { categories: category.map(name => new RegExp(`^${name}$`)) } },
+                        }])
+                        found = await query.test()
+                    }
+                    if (!names.size) return found
+                    for (const [modelId, ids] of Object.entries(found)) {
+                        const items = await readCostData(modelId)?.readCostItems(ids)
+                        found[modelId] = new Set([...items ?? []].filter(([, item]) => item && names.has(item.name)).map(([id]) => id))
+                    }
+                    return found
+                }
+                const result = cached ?? await collectCostAnalysis(
+                    fragments, await findCostItems(), limitSelection ? scope : undefined, readCostData,
+                    {
+                        assignment: IfcFileLabel_CostAssignment, unitCost: IfcFileLabel_UnitCost,
+                        elementClasses: !limitSelection && allClasses ? new Set(category) : undefined,
+                        resource: resource === IfcFileLabel_TotalCost ? undefined : resource,
                     },
-                    relation: {
-                        name: "Controls",
-                        query: {
-                            categories: Array.isArray(category) ? category.map(c => new RegExp(`^${c}$`)) : [new RegExp(`^${category}$`)]
-                        }
-                    }
-                },
-            ])
-
-            const modelsList = Array.from(fragments.list.keys())
-            let final_costitem_ids: OBC.ModelIdMap | undefined = {}
-            modelsList.forEach((model) => {
-                if (final_costitem_ids) {
-                    final_costitem_ids[model] = new Set<number>()
-                }
-            }) //initialize the map with empty sets for each model --> needed to transparency other models if do not have cost items
-            
-            // ora è possibile colorare solo gli elementi selezionati se la spunta per questo filtro è attiva
-            if (limitSelection) {
-                const selection = highlighter.selection.select
-                const selectionData = await fragments.getData(selection, { relations: { 'HasAssignments': { attributes: true, relations: false } } })
-                for (const [model, elements] of Object.entries(selectionData)) {
-                    const costItemIds = new Set<number>()
-                    for (const element of elements) {
-                        const assignments = (element as any)?.['HasAssignments'] as any[] | undefined
-                        if (!assignments?.length) continue
-                        for (const assignment of assignments) {
-                            const isCostItem = assignment?._category?.value === "IFCCOSTITEM"
-                            const localId = assignment?._localId?.value
-                            const costItemName = assignment?.Name?.value as string
-                            if (limitToCostItemNameList.length > 0 && !limitToCostItemNameList.includes(costItemName)) {
-                                continue //skip this cost item if its name is not in the list of allowed names
-                            }
-                            if (isCostItem && typeof localId === 'number') {
-                                costItemIds.add(localId)
-                            }
-                        }
-                    }
-                    final_costitem_ids[model] = costItemIds
-                }
-            } else {
-                //here query is executed
-                const startTime_1 = performance.now(); // Start timer
-                limitToCostItemNameList.length == 0 ?
-                    final_costitem_ids = await finder.list.get('COSTITEM_REL_CATEGORY')?.test() :
-                    final_costitem_ids = await finder.list.get('COSTITEM_REL_CATEGORY_CODE')?.test()
-                const endTime_1 = performance.now(); // End timer
-                const loadTime_1 = ((endTime_1 - startTime_1) / 1000).toFixed(2); // seconds
-                console.log(`TIME ${loadTime_1} s: find localIds of all cost items related to selected categories`);
-            }
-
-            if (!final_costitem_ids || Object.keys(final_costitem_ids).length == 0) { //return the function if any cost item is found and print the message in the panel
-                if (limitSelection) {
-                    panelDown.innerHTML = `
-                        <bim-label style="padding:1rem; padding-bottom:0.25rem;"><strong>ATTENTION: "Limit to selected elements" setting is enabled BUT no elements are selected</strong></bim-label>
-                    `
-                } else {
-                    panelDown.innerHTML = `
-                        <bim-label style="padding:1rem; padding-bottom:0.25rem;"><strong>Any COST ITEM related to:</strong></bim-label>
-                        <bim-label style="display:flex; padding:1rem; padding-top:0px; white-space:normal">${category.join(", ").replace("ALL IFC CLASSES, ", "")}.</bim-label>
-                    `
-                }
-                updateCountLabel({countItems:0, countCostItems:0, countResources:0})
-                return
-            }
-
-            //step 2: get data of found cost items
-            const startTime_2 = performance.now(); // Start timer
-            const filteredCostItems = await fragments.getData(final_costitem_ids, {
-                attributesDefault: false,
-                attributes: ['ObjectType'],
-                relations: {
-                    'Controls': {attributes:true,relations:false},
-                    'CostValues': {attributes:true,relations:false}
-                    }
-                })
-            const endTime_2 = performance.now(); // End timer
-            const loadTime_2 = ((endTime_2 - startTime_2) / 1000).toFixed(2); // seconds
-            console.log(`TIME ${loadTime_2} s: get data of previous cost items localIds`)
-
-            if (resource != IfcFileLabel_TotalCost){ //this means that a resource is selected
-                const normalizeResourceCost = ['Volume','Property','Attribute','Number'].includes(normalization)
-                type elemDataType = {
-                    elemModel: string,
-                    elemId: number,
-                    elemGlobalId: string,
-                    elemName: string,
-                    elemObjectType: string,
-                    totalResourceCost: number,
-                    currency: string,
-                    category: string,
-                }
-                //initialize some maps needed for the process
-                const model_resources_Map: {[key:string]:{[key:number]:number}} = {} //map per each model
-                const model_resourcesColor_Map: {[key:string]:{[key:number]:number | null}} = {} //resource costs used for coloring and filtering
-                const model_normalizationQuantity_Map: {[key:string]:{[key:number]:{value?:number, label:string}}} = {}
-                const model_costCount_Map: {[key:string]:{[key:number]:number}} = {} //map per each model
-                const elementsData_Array: elemDataType[] = [] //array to stock data of each element to be shown in the table
-                const model_resourcesDetails_Map: {[model:string]:{[elemId:number]:{resourceUnitCost:string, elemQuantity:string, resourceDescription:string, resourceName:string}[]}} = {}
-                const getLocalId = (item: any) => item?._localId?.value as number | undefined
-                const mapItemsByLocalId = (items: any[] = []) => {
-                    const itemsMap: {[key:number]:any} = {}
-                    for (const item of items) {
-                        const localId = getLocalId(item)
-                        if (typeof localId === 'number') itemsMap[localId] = item
-                    }
-                    return itemsMap
-                }
-
-                const startTime_resourceCostData = performance.now(); // Start timer
-                for (const [model,costItems] of Object.entries(filteredCostItems)){ //loop over each model
-                    let resourceCurrency = 'nd' //default value, here because is supposed that is used always the same currency in the same project
-                    const elem_resources_Map: {[key:number]:number} = {} //map to associate to each element id the related sum of ALL costs of the chosen resource category
-                    const elem_resourcesColor_Map: {[key:number]:number | null} = {}
-                    const elem_normalizationQuantity_Map: {[key:number]:{value?:number, label:string}} = {}
-                    const elem_costCount_Map: {[key:number]:number} = {} //map to associate to each element id the number of related cost items
-                    const elem_resourcesDetails_Map: {[elemId:number]:{resourceUnitCost:string, elemQuantity:string, resourceDescription:string, resourceName:string}[]} = {}
-                    const costItemMeta = costItems.map((ci) => {
-                        // --> pay attention: multiple cost items could be related to the same object and moreover each cost item could have more than one unit cost of the same category
-                        // example: one column with 5 cost items related and each cost item has 1,2,3 or more unit costs of the same category
-                        const elemId = (((ci['Controls'] as any)[0] as FRAGS.ItemData)['_localId'] as FRAGS.ItemAttribute).value as number //localId of filtered elements
-                        const cvId = (ci['CostValues'] as any)[0]._localId.value ? (ci['CostValues'] as any)[0]._localId.value : 'nd'
-                        return typeof cvId === 'number' ? { ci, elemId, cvId } : null
-                    }).filter(Boolean) as {ci:any, elemId:number, cvId:number}[]
-
-                    const costValueIds = new Set<number>(costItemMeta.map(({ cvId }) => cvId))
-                    const costValueRecord = costValueIds.size === 0 ? null : await fragments.getData({[model]: costValueIds},{
-                        attributesDefault: true,
-                        relationsDefault: {
-                            attributes: true,
-                            relations: false //here is the only point where could be accepted because there are only few relations to load and they are in a closed loop
-                        }
-                    })
-                    const costValuesById = mapItemsByLocalId(costValueRecord?.[model] as any[] ?? [])
-
-                    const unitBasisIds = new Set<number>()
-                    const componentIds = new Set<number>()
-                    const elementIds = new Set<number>()
-                    for (const { elemId, cvId } of costItemMeta) {
-                        elementIds.add(elemId)
-                        const costValue = costValuesById[cvId]
-                        const unitBasisId = getLocalId(costValue?.['UnitBasis']?.[0])
-                        const componentId = getLocalId(costValue?.['Components']?.[0])
-                        if (typeof unitBasisId === 'number') unitBasisIds.add(unitBasisId)
-                        if (typeof componentId === 'number') componentIds.add(componentId)
-                    }
-
-                    const unitBasisRecord = unitBasisIds.size === 0 ? null : await fragments.getData({[model]: unitBasisIds},{
-                        attributesDefault: true,
-                        relationsDefault: {
-                            attributes: true,
-                            relations: false
-                        }
-                    })
-                    const unitBasisById = mapItemsByLocalId(unitBasisRecord?.[model] as any[] ?? [])
-
-                    const componentsRecord = componentIds.size === 0 ? null : await fragments.getData({[model]: componentIds},{
-                        attributesDefault: true,
-                        relationsDefault: {
-                            attributes: true,
-                            relations: true
-                        }
-                    })
-                    const componentsById = mapItemsByLocalId(componentsRecord?.[model] as any[] ?? [])
-
-                    const priceAnalysisComponentIds = new Set<number>()
-                    for (const component of Object.values(componentsById)) {
-                        const priceAnalysisComponents = (component as any)?.['Components']
-                        if (!priceAnalysisComponents) continue
-                        for (const priceAnalysisComponent of priceAnalysisComponents) {
-                            const pacId = getLocalId(priceAnalysisComponent)
-                            if (typeof pacId === 'number') priceAnalysisComponentIds.add(pacId)
-                        }
-                    }
-
-                    const priceAnalysisComponentRecord = priceAnalysisComponentIds.size === 0 ? null : await fragments.getData({[model]: priceAnalysisComponentIds},{
-                        attributesDefault: true,
-                        relationsDefault: {
-                            attributes: true,
-                            relations: true
-                        }
-                    })
-                    const priceAnalysisComponentById = mapItemsByLocalId(priceAnalysisComponentRecord?.[model] as any[] ?? [])
-
-                    const modelItems = elementIds.size === 0
-                        ? []
-                        : await fragments.list.get(model)?.getItemsData([...elementIds]) ?? []
-                    const modelItemsById = mapItemsByLocalId(modelItems as any[])
-                    const propertyNormalizationByItemId = new Map<number, number>()
-                    const attributeNormalizationByItemId = new Map<number, number>()
-                    const propertyNormalizationThenByByItemId = new Map<number, number>()
-                    const attributeNormalizationThenByByItemId = new Map<number, number>()
-                    const volumeNormalizationByItemId = new Map<number, number>()
-                    const volumeNormalizationThenByByItemId = new Map<number, number>()
-                    const numberNormalizationByItemId = new Map<number, number>()
-                    const numberNormalizationThenByByItemId = new Map<number, number>()
-
-                    if (normalization == 'Property' || normalizationThenBy == 'Property') {
-                        const pSetName = normalizationPSetName.value as string
-                        const propertyName = normalizationPropertyName.value as string
-                        const pSetNameThenBy = normalizationThenByPSetName.value as string
-                        const propertyNameThenBy = normalizationThenByPropertyName.value as string
-                        const propertyChoice = normalizationPropertyChoiceButton.label as string
-                        const propertyChoiceThenBy = normalizationThenByPropertyChoiceButton.label as string
-                        const itemsData = elementIds.size === 0 ? null : await fragments.getData({[model]: elementIds}, {
-                            attributesDefault: true,
-                            relations: {
-                                IsDefinedBy: {
-                                    attributes: true,
-                                    relations: true,
-                                },
-                                IsTypedBy: {
-                                    attributes: true,
-                                    relations: true,
-                                }
-                            },
-                        })
-                        for (const itemData of itemsData?.[model] ?? []) {
-                            const localId = getLocalId(itemData)
-                            if (typeof localId !== 'number') continue
-                            if (normalization == 'Property') {
-                                const value = await getPropertyValueForNormalization(itemData, pSetName, propertyName, model, propertyChoice)
-                                if (Number.isFinite(value)) propertyNormalizationByItemId.set(localId, value!)
-                            }
-                            if (normalizationThenBy == 'Property') {
-                                const value = await getPropertyValueForNormalization(itemData, pSetNameThenBy, propertyNameThenBy, model, propertyChoiceThenBy)
-                                if (Number.isFinite(value)) propertyNormalizationThenByByItemId.set(localId, value!)
-                            }
-                        }
-                    }
-                    if (normalization == 'Attribute' || normalizationThenBy == 'Attribute') {
-                        const attributeName = normalizationAttributeName.value as string
-                        const itemsData = elementIds.size === 0 ? null : await fragments.getData({[model]: elementIds}, {
-                            attributesDefault: true,
-                            relationsDefault: { attributes: false, relations: false }
-                        })
-                        for (const itemData of itemsData?.[model] ?? []) {
-                            const localId = getLocalId(itemData)
-                            if (typeof localId !== 'number') continue
-                            if (normalization == 'Attribute') {
-                                const value = (itemData[attributeName] as FRAGS.ItemAttribute)?.value
-                                if (Number.isFinite(value)) attributeNormalizationByItemId.set(localId, value!)
-                            }
-                            if (normalizationThenBy == 'Attribute') {
-                                const value = (itemData[attributeName] as FRAGS.ItemAttribute)?.value
-                                if (Number.isFinite(value)) attributeNormalizationThenByByItemId.set(localId, value!)
-                            }
-                        }
-                    }
-                    if (normalization == 'Volume' || normalizationThenBy == 'Volume') {
-                        for (const elemId of elementIds) {
-                            if (typeof elemId !== 'number') continue
-                            if (normalization == 'Volume') {
-                                const value = await fragments.list.get(model)?.getItemsVolume([Number(elemId)])
-                                if (Number.isFinite(value)) volumeNormalizationByItemId.set(elemId, value!)
-                            }
-                            if (normalizationThenBy == 'Volume') {
-                                const value = await fragments.list.get(model)?.getItemsVolume([Number(elemId)])
-                                if (Number.isFinite(value)) volumeNormalizationThenByByItemId.set(elemId, value!)
-                            }
-                        }
-                    }
-                    if (normalization == 'Number' || normalizationThenBy == 'Number') {
-                        for (const elemId of elementIds) {
-                            if (typeof elemId !== 'number') continue
-                            if (normalization == 'Number') {
-                                const value = Number(normalizationNumber.value as string) ? Number(normalizationNumber.value as string) : 1
-                                if (Number.isFinite(value)) numberNormalizationByItemId.set(elemId, value!)
-                            }
-                            if (normalizationThenBy == 'Number') {
-                                const value = Number(normalizationThenByNumber.value as string) ? Number(normalizationThenByNumber.value as string) : 1
-                                if (Number.isFinite(value)) numberNormalizationThenByByItemId.set(elemId, value!)
-                            }
-                        }
-                    }
-
-                    for (const { elemId, cvId } of costItemMeta) { //loop over each filtered cost item (cost items are not ordered)
-                        const costValue = costValuesById[cvId]
-                        if (!costValue) continue
-
-                        const elemQuantity = costValue['UnitBasis']?.[0]?.['ValueComponent']?.value //quantity of the element used to calculate its cost
-                        if (typeof elemQuantity !== 'number') continue
-
-                        const unitBasisId = getLocalId(costValue['UnitBasis']?.[0])
-                        const unitBasis = typeof unitBasisId === 'number' ? unitBasisById[unitBasisId] : null
-                        const elemQuantityUnitMeasure = unitBasis
-                            ? convertUnits(unitBasis['UnitComponent']?.[0]?.['Name']?.value)
-                            : 'nd'
-
-                        const componentId = getLocalId(costValue['Components']?.[0])
-                        const component = typeof componentId === 'number' ? componentsById[componentId] : null
-                        if (!component?._category?.value) continue //check if there is unit cost --> if no unit cost means no price analysis means go to the nex cot item
-
-                        const priceAnalysisComponents = component['Components'] //components per each unit cost
-                        if (priceAnalysisComponents == undefined) continue //check if there is price analysis related to unit cost --> if no price analysis means go to the next cost item
-
-                        elem_resourcesDetails_Map[elemId] = elem_resourcesDetails_Map[elemId] || [] //initialize the array if it does not exist
-                        
-                        const resourceValuesArray: any[] = [] //array is needed if there are more then one components with the same resource category within the same unitary cost item
-                        for (const p of priceAnalysisComponents){ //loop over each component of single cost item --> so to keep together the more unit costs related to the same resource category
-                            const pacId = getLocalId(p)
-                            if (!pacId) continue
-                            const pac = priceAnalysisComponentById[pacId] as any
-                            if (!pac) continue
-                            if (!pac['Category']) continue //checks if the component has a category
-                            if ((pac['Category'].value as string).toUpperCase() == (resource as string).toUpperCase()){ //checks the correspondance between components resource category and the one selected
-                                const getPacValue = (propertyName: string) => {
-                                    try {
-                                        return pac[propertyName]?.value ?? 'nd'
-                                    } catch (error) {
-                                        return 'nd'
-                                    }
-                                }
-                                const resourceDescription = getPacValue('Description') //description of the resource
-                                const resourceName = getPacValue('Name') //name of the resource
-                                let resourceUnitCost
-                                try {
-                                    resourceUnitCost = pac['AppliedValue'][0]['ValueComponent'].value //unit cost of the resource
-                                } catch (error) {
-                                    continue
-                                }
-                                resourceCurrency = convertCurrency(pac['AppliedValue'][0]['UnitComponent'][0]['Currency'].value) //currency of the resource unit cost
-                                resourceValuesArray.push(resourceUnitCost*elemQuantity) //multiply the single resource with the quantity to obtain the element specific resource cost
-                                elem_resourcesDetails_Map[elemId].push({ //save in the object the details of the single resource
-                                    resourceUnitCost: `${resourceUnitCost} ${resourceCurrency}`,
-                                    elemQuantity: `${Math.round(elemQuantity*100)/100} ${elemQuantityUnitMeasure}`, //round the quantity to 2 decimal places
-                                    resourceDescription: resourceDescription,
-                                    resourceName: resourceName,
-                                })
-                            }
-                        }
-                        if (resourceValuesArray.length !== 0){ //checks if the array is not empty (empty = no resources found)
-                            //case 1a: more than one resource of the chosen category within the same unit cost item: sums all of the values
-                            const resourceCost = resourceValuesArray.length>1 ? resourceValuesArray.reduce((s,v)=>s+v,0) : resourceValuesArray[0]
-                            //case 1b: more than one cost item related to the same element: sums all the resources values across them
-                            elem_resources_Map[elemId] ? elem_resources_Map[elemId] += resourceCost : elem_resources_Map[elemId] = resourceCost
-                            //update cost items count
-                            elem_costCount_Map[elemId] ? elem_costCount_Map[elemId] += 1 : elem_costCount_Map[elemId] = 1
-                        }
-                        //it does not have any sense to add here object to organize elements because until the end of costitems loops could always be new cost items related to the same element
-                    }
-                    //step 3: organize elements by category in a new object
-                    // this map is needed only for creating the table
-                    const startTime_elementsArray = performance.now(); // Start timer
-                    for (const [elemId,resourceCost] of Object.entries(elem_resources_Map)){ //loop over each element id and its total resource cost
-                        const item = [modelItemsById[Number(elemId)]]
-                        if (!item[0]) continue //checks if the item exists
-                        let normalizationValue: number | undefined
-                        let normalizationThenByValue: number | undefined = 1
-                        if (normalizationThenBy == 'Property'){
-                            normalizationThenByValue = propertyNormalizationThenByByItemId.get(Number(elemId))
-                        } else if (normalizationThenBy == 'Attribute'){
-                            normalizationThenByValue = attributeNormalizationThenByByItemId.get(Number(elemId))
-                        } else if (normalizationThenBy == 'Volume'){
-                            normalizationThenByValue = volumeNormalizationThenByByItemId.get(Number(elemId))
-                        } else if (normalizationThenBy == 'Number'){
-                            normalizationThenByValue = numberNormalizationThenByByItemId.get(Number(elemId))
-                        }
-                        if (normalization == 'Volume'){
-                            normalizationValue = volumeNormalizationByItemId.get(Number(elemId))
-                        } else if (normalization == 'Property'){
-                            normalizationValue = propertyNormalizationByItemId.get(Number(elemId))
-                        } else if (normalization == 'Attribute'){
-                            normalizationValue = attributeNormalizationByItemId.get(Number(elemId))
-                        } else if (normalization == 'Number'){
-                            normalizationValue = numberNormalizationByItemId.get(Number(elemId))
-                        }
-
-                        let finalNormalizedResourceCost = null
-                        let finalNormalizationResourceValue = null
-                        if (normalizationOperatorOne == 'Divide' && normalizationOperatorTwo == 'Divide'){
-                            finalNormalizedResourceCost = (normalizationValue && normalizationThenByValue) ? resourceCost / normalizationValue / normalizationThenByValue : null
-                            finalNormalizationResourceValue = (normalizationValue && normalizationThenByValue) ? normalizationValue * normalizationThenByValue : null
-                        } else if (normalizationOperatorOne == 'Divide' && normalizationOperatorTwo == 'Multiply'){
-                            finalNormalizedResourceCost = (normalizationValue && normalizationThenByValue) ? resourceCost / normalizationValue * normalizationThenByValue : null
-                            finalNormalizationResourceValue = (normalizationValue && normalizationThenByValue) ? normalizationValue / normalizationThenByValue : null
-                        } else if (normalizationOperatorOne == 'Multiply' && normalizationOperatorTwo == 'Divide'){
-                            finalNormalizedResourceCost = (normalizationValue && normalizationThenByValue) ? resourceCost * normalizationValue / normalizationThenByValue : null
-                            finalNormalizationResourceValue = (normalizationValue && normalizationThenByValue) ? normalizationThenByValue / normalizationValue : null
-                        } else if (normalizationOperatorOne == 'Multiply' && normalizationOperatorTwo == 'Multiply'){
-                            finalNormalizedResourceCost = (normalizationValue && normalizationThenByValue) ? resourceCost * normalizationValue * normalizationThenByValue : null
-                            finalNormalizationResourceValue = (normalizationValue && normalizationThenByValue) ? 1/(normalizationValue * normalizationThenByValue) : null
-                        }
-
-                        const analysisResourceCost = normalization === 'None' ? resourceCost : finalNormalizedResourceCost
-                        
-                        if (removeNulls && analysisResourceCost === null) {
-                            delete elem_resources_Map[Number(elemId)]
-                            delete elem_costCount_Map[Number(elemId)]
-                            delete elem_resourcesDetails_Map[Number(elemId)]
-                            continue
-                        }
-
-                        const normalizationQuantityLabel = finalNormalizationResourceValue ? `${formatNumber(finalNormalizationResourceValue)}` : 'nd'
-                        elem_normalizationQuantity_Map[Number(elemId)] = {
-                            value: finalNormalizationResourceValue ?? undefined,
-                            label: normalizeResourceCost ? normalizationQuantityLabel : 'nd'
-                        }
-                        elem_resourcesColor_Map[Number(elemId)] = analysisResourceCost
-                        const elemData : elemDataType = {
-                            elemModel: model,
-                            elemId: Number(elemId),
-                            elemGlobalId: (item as any)[0]['_guid'].value,
-                            elemName: (item as any)[0]['Name'].value,
-                            elemObjectType: (item as any)[0]['ObjectType'].value,
-                            totalResourceCost: resourceCost,
-                            currency: resourceCurrency,
-                            category: (item as any)[0]['_category'].value
-                        }
-                        elementsData_Array.push(elemData)
-                    }
-                    const endTime_elementsArray = performance.now(); // End timer
-                    const loadTime_elementsArray = ((endTime_elementsArray - startTime_elementsArray) / 1000).toFixed(2); // seconds
-                    console.log(`TIME ${loadTime_elementsArray} s: elementsData_Array`)
-                    //step 4: associate to each model the map of element id and total resource cost
-                    //category map is not needed here, because this one is used for selecting and color elements
-                    model_resources_Map[model] = elem_resources_Map
-                    model_resourcesColor_Map[model] = elem_resourcesColor_Map
-                    model_normalizationQuantity_Map[model] = elem_normalizationQuantity_Map
-                    model_costCount_Map[model] = elem_costCount_Map
-                    model_resourcesDetails_Map[model] = elem_resourcesDetails_Map
-                }
-                const endTime_resourceCostData = performance.now(); // End timer
-                const loadTime_resourceCostData = ((endTime_resourceCostData - startTime_resourceCostData) / 1000).toFixed(2); // seconds
-                console.log(`TIME ${loadTime_resourceCostData} s: get resource cost data`)
-                
-                const allSelectedItemsModelIdMap = Object.fromEntries(
-                    Object.entries(model_resources_Map).map(([k, v]) => [k, new Set(Object.keys(v).map(Number))])
+                    formula, Boolean(removeNulls), report, signal,
                 )
+                if (canceled()) return
+                if (!selectOnly) cachedAnalysis = { key: analysisKey, result }
+                if (issues.size) {
+                    console.warn('IFC cost data warnings', [...issues])
+                    addOverlay(BUI.html`Cost Analysis found incomplete IFC data. See the console for details.`, 'warning')
+                }
+                const [modelTo_localIdToColor_map, modelTo_localIdToNormalizedValue_map] = getColors(result.costs)
+                const matchingIds = Object.fromEntries(Object.entries(result.costs).map(([model, costs]) => [
+                    model,
+                    new Set(Object.keys(costs).map(Number).filter(id =>
+                        costs[id] === null || Boolean(modelTo_localIdToColor_map[model]?.[id]))),
+                ]))
+                if (selectOnly) {
+                    selectingAnalysis++
+                    try {
+                        await highlighter.highlightByID('select', matchingIds, true, false)
+                    } finally {
+                        selectingAnalysis--
+                    }
+                    return
+                }
 
-                //step 6: highlight or color element
-                //color rows indipendentely from models
-                //time to do next if very low
-                if (btn == 'Color'){
-                    //this step is moved here to handle with ranges, in this way the localIdToColor_map contains only item within the range
-                    //step 5.0.1: normalize total resource cost to color across models
-                    const [modelTo_localIdToColor_map, modelTo_localIdToNormalizedValue_map] = normalizeAndMapToColor(numericCostsForColorScale(model_resourcesColor_Map),colorscale,rangeMin,rangeMax,rangeIntervalInOut,rangeNormalOrCost) //use this function to normalize values between 0 and 1 and return color and normalized value
+                const matchesRange = (row: { Model: string, ItemId: number }) => matchingIds[row.Model]?.has(row.ItemId)
+                const visibleData = result.data.kind === 'resource'
+                    ? { kind: 'resource' as const, rows: result.data.rows.filter(matchesRange) }
+                    : { kind: 'total' as const, rows: result.data.rows.filter(matchesRange) }
+                const rows = visibleData.rows
+                const countCostItems = new Set(rows.map(row => costElementKey(row.Model, row.CostItemId))).size
+                const countItems = Object.values(matchingIds).reduce((sum, ids) => sum + ids.size, 0)
+                updateCountLabel({ countItems, countCostItems, countResources: visibleData.kind === 'resource' ? rows.length : 0 })
+                await applyCostColors(modelTo_localIdToNormalizedValue_map, result.costs, colorscale, signal)
+                if (canceled()) return
+                if (limitSelection && isModelIdMapEmpty(scope)) {
+                    panelDown.innerHTML = ''
+                    panelDown.append(BUI.Component.create(() => BUI.html`
+                        <bim-label style="padding:1rem">Select elements to run this analysis.</bim-label>
+                    `))
+                    await reportColorResult()
+                    return
+                }
+
+                if (visibleData.kind === 'resource') {
+                    const resourceRows = visibleData.rows
+                    const normalizeResourceCost = normalized
+                    let renderedPalette = colorscale
+                    type ResourceChartGroup = 'IfcClass' | 'ElementObjectType' | 'Resource' | 'Cost range'
+                    let activeChart: ResourceChartGroup = 'Cost range'
 
                     //step 5: RESOURCE TABLE CREATION
                     //table type for resource table
                     type dynamicResourceTableData = {
                         Model: string,
-                        ItemId?: number, //optional because it is not needed in the first row
+                        ItemId: number,
                         GlobalId?: string, //optional because it is not needed in the first row
                         ElementName: string,
                         ElementObjectType: string,
                         ElementIfcClass: string,
                         ResourceName: string,
                         ResourceDescription: string,
-                        ResourceCost: string,
+                        ResourceCost: number | 'nd',
+                        Currency: string,
+                        QuantityUnit: string,
                         ResourceCostRange?: string,
-                        ResourceUnitCost: string,
-                        ElementQuantity: string,
-                        NormalizedCost: string,
+                        ResourceUnitCost: number | 'nd',
+                        ElementQuantity: number | 'nd',
+                        NormalizedCost: number | 'nd',
                         NormalizedValue: string,
                     }
                     //resource table
                     const dynamicResourceTable = document.createElement("bim-table") as BUI.Table<dynamicResourceTableData>
-                    dynamicResourceTable.data = [{
-                        data: {
-                            GlobalId: '',
-                            ElementName: '',
-                            ElementObjectType: '',
-                            ElementIfcClass: '',
-                            ResourceName: '',
-                            ResourceDescription: '',
-                            ResourceCost: '',
-                            NormalizedValue: '',
-                            ResourceUnitCost: '',
-                            ElementQuantity: '',
-                            NormalizedCost: '',
-                        }
-                    }]
-                    dynamicResourceTable.data = [] //initialize the table and some settings
                     dynamicResourceTable.preserveStructureOnFilter = true
                     dynamicResourceTable.style.borderRadius = "var(--bim-text-input--bdrs, var(--bim-ui_size-4xs))"
                     const resourceNormalizationHiddenColumns: (keyof dynamicResourceTableData)[] = normalizeResourceCost ? [] : ['NormalizedCost']
-                    dynamicResourceTable.hiddenColumns = ['Model','ItemId', 'GlobalId', ...resourceNormalizationHiddenColumns]
+                    dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId', 'GlobalId', ...resourceNormalizationHiddenColumns]
                     currentVisibleColumnsResourceDropdown = normalizeResourceCost ? visibleColumnsResourceDropdown_classicGroups_withNormalization : visibleColumnsResourceDropdown_classicGroups
                     //create the table:
                     //initialize also NormalizedValue column which will be populated after
@@ -1305,91 +1234,34 @@ export function MainViewer () {
                         dynamicResourceTable.data = [...dynamicResourceTable.data]
                         dynamicResourceTable.requestUpdate()
                     }
-                    visibleColumnsResourceDropdown_ResourceGroup.addEventListener('change', (e) => {
-                        onVisibleColumnsResourceChange(e)
-                    })
-                    visibleColumnsResourceDropdown_ResourceGroup_withNormalization.addEventListener('change', (e) => {
-                        onVisibleColumnsResourceChange(e)
-                    })
-                    visibleColumnsResourceDropdown_classicGroups.addEventListener('change', (e) => {
-                        onVisibleColumnsResourceChange(e)
-                    })
-                    visibleColumnsResourceDropdown_classicGroups_withNormalization.addEventListener('change', (e) => {
-                        onVisibleColumnsResourceChange(e)
-                    })
+                    for (const dropdown of [
+                        visibleColumnsResourceDropdown_ResourceGroup,
+                        visibleColumnsResourceDropdown_ResourceGroup_withNormalization,
+                        visibleColumnsResourceDropdown_classicGroups,
+                        visibleColumnsResourceDropdown_classicGroups_withNormalization,
+                    ]) dropdown.addEventListener('change', onVisibleColumnsResourceChange, { signal })
                     
-                    //time to do next operations very low
-                    let countItems = 0, countResources = 0, countCostItems = 0
-                    let totalResourceCost = 0
-                    let totalResourceCurrency = ''
-                    //this works with more models because this map does not divide items by model
-                    //so the table is correctly created
-                    for (const elem of elementsData_Array) {
-                        const elemColor = modelTo_localIdToColor_map[elem.elemModel]?.[elem.elemId]
-                        const analysisCost = model_resourcesColor_Map[elem.elemModel]?.[elem.elemId]
-                        if (!elemColor && analysisCost !== null) continue //numeric costs still follow the selected range
-                        countItems += 1
-                        countCostItems += model_costCount_Map[elem.elemModel]?.[elem.elemId] || 0 //sum all the count of cost items only of the items within the range
-                        
-                        for (const resourceDetails of model_resourcesDetails_Map[elem.elemModel]?.[elem.elemId] ?? []){
-                            countResources += 1
-                            const resourceRowCost = Math.round((Number(resourceDetails.resourceUnitCost.split(' ')[0])*Number(resourceDetails.elemQuantity.split(' ')[0]))*100)/100
-                            const normalizationValue = model_normalizationQuantity_Map[elem.elemModel]?.[elem.elemId]?.value
-                            totalResourceCost += resourceRowCost
-                            totalResourceCurrency = elem.currency
-                            dynamicResourceTable.data.push({
-                                data: {
-                                    Model: elem.elemModel,
-                                    ItemId: elem.elemId,
-                                    GlobalId: elem.elemGlobalId,
-                                    ElementName: elem.elemName,
-                                    ElementObjectType: elem.elemObjectType,
-                                    ElementIfcClass: elem.category,
-                                    ResourceName: resourceDetails.resourceName,
-                                    ResourceDescription: resourceDetails.resourceDescription,
-                                    ResourceCost: `${resourceRowCost} ${elem.currency}`,
-                                    ResourceCostRange: elemColor ? getColorRangeKeyByColorValue(elemColor) : 'nd', //null costs have no color range
-                                    ResourceUnitCost: resourceDetails.resourceUnitCost,
-                                    ElementQuantity: resourceDetails.elemQuantity,
-                                    NormalizedCost: normalizeResourceCost ? `${normalizationValue?formatNumber_Cost(resourceRowCost/normalizationValue):'nd'} ${elem.currency}` : 'nd',
-                                    NormalizedValue: '',
-                                }
-                            })
-                        }
-                    }
-    
-                    await highlighter.clear() //reset previous selections of highlighter
-                    updateCountLabel({countItems:countItems, countCostItems:countCostItems, countResources:countResources})
-                    //6.1: color model before table creation
-                    //removed homogeneous coloring because in does not make sense to use too many color shades, they will be not recognizable each other
-                    //here things comes different because to highlight and color elements the model is needed
-                    //so, the highlighting is by model but the color and the normal value is kept from the map calculated outside of this loop
-                    const groupedColors = groupIdsByNormalizedValuePerModel(components, modelTo_localIdToNormalizedValue_map, model_resourcesColor_Map, colorscale)
-                    for (const [model,modelTo_localIdToColor_map] of Object.entries(groupedColors)) {
-                        const geomItems = await fragments.list.get(model)?.getItemsIdsWithGeometry()
-                        onSetTransparency({[model]:new Set(geomItems)})
-                        for (const [color,ids] of Object.entries(modelTo_localIdToColor_map)) {
-                            const modelIdMap: OBC.ModelIdMap = { [model]: new Set<number>(ids.map(str => Number(str)).filter(n => !isNaN(n))) } //create the model id map
-                            highlighter.highlightByID(color,modelIdMap,false,false) //color elements using highlighter
-                        }
-                    }
-
-                    //step 6.2: add the normalized value to the table, pay attention: it is only a render value, it will not be saved in the table
-                    //changing this value here is independent from model
-                    dynamicResourceTable.dataTransform.NormalizedValue = (value, rowData) => {
-                        const { Model, ItemId } = rowData
-                        if (!Model || !ItemId) return value //if Model or ItemId is not defined, return the original value
-                        const normalizedValue = modelTo_localIdToNormalizedValue_map[Model]?.[ItemId]
-                        return normalizedValue === undefined ? 'nd' : Math.round(normalizedValue*1000)/1000
-                    }
-                    //document.getElementById('resource_groupby_costrange')!.click()
+                    const resourceTableRows: { data: dynamicResourceTableData }[] = resourceRows.map(({ CostItemId, ...row }) => {
+                        const color = modelTo_localIdToColor_map[row.Model]?.[row.ItemId]
+                        return { data: {
+                            ...row,
+                            ResourceCost: row.ResourceCost ?? 'nd',
+                            ResourceCostRange: color ? getColorRangeKeyByColorValue(color) ?? color : 'nd',
+                            ResourceUnitCost: row.ResourceUnitCost ?? 'nd',
+                            ElementQuantity: row.ElementQuantity ?? 'nd',
+                            NormalizedCost: row.NormalizedCost ?? 'nd',
+                            NormalizedValue: '',
+                        } }
+                    })
+                    dynamicResourceTable.data = resourceTableRows
+                    let displayedResources = resourceTableRows.map(row => row.data)
 
                     sortbyResourceDropdown.addEventListener('change', (e) => {
                         if (!e.target) return
                         const field = (e.target as BUI.Dropdown).value[0]
                         const ascending = sortbyDirectionResourceCost.icon=='meteor-icons:arrow-up' ? false : true
-                        onSortDynamicTable(dynamicResourceTable, field, ascending, resourceCostPerGroupedTable, 'resource')}
-                    )
+                        onSortDynamicTable(dynamicResourceTable, field, ascending, true)
+                    }, { signal })
                     const sortbyDirectionResourceCost = BUI.Component.create<BUI.Dropdown>(
                         () => BUI.html`
                             <bim-button icon='meteor-icons:arrow-up' style="max-width:fit-content; z-index:100" tooltip-text='Ascending or descending order'
@@ -1398,88 +1270,24 @@ export function MainViewer () {
                                     const button = e.target as BUI.Button
                                     button.icon = button.icon=='meteor-icons:arrow-up' ? 'meteor-icons:arrow-down' : 'meteor-icons:arrow-up'
                                     const ascending = button.icon=='meteor-icons:arrow-up' ? false : true
-                                    onSortDynamicTable(dynamicResourceTable, sortbyResourceDropdown.value[0], ascending, resourceCostPerGroupedTable, 'resource')}}">
+                                    onSortDynamicTable(dynamicResourceTable, sortbyResourceDropdown.value[0], ascending, true)}}">
                         </bim-button>`,
                     )
-                    const groupResourceIfcClasses = new Set<string>()
-                    const groupResourceElements = new Set<string>()
-                    const groupResourceNames = new Set<string>()
-    
-                    const resourceCostPerGroupedTable: {[group: string]: {resourceCost: number, normalizedCost: number | null, currency: string, resourceDescription?: string, resourceUnitCost?: string, model?:string, itemId?: number}} = {}
-                    const addGroupedNormalizedCost = (group: string, value: number | null) => {
-                        const current = resourceCostPerGroupedTable[group].normalizedCost
-                        resourceCostPerGroupedTable[group].normalizedCost = current === null || value === null ? null : current + value
-                    }
-                    
-                    for (const row of dynamicResourceTable.data){
-                        const groupIfcClass = row.data.ElementIfcClass
-                        const groupElement = row.data.ElementName
-                        const groupResourceName = row.data.ResourceName
-                        if (!groupIfcClass || !groupElement || !groupResourceName) continue
-                        const cost = Number((row.data.ResourceCost as string).split(' ')[0])
-                        const currency = (row.data.ResourceCost as string).split(' ')[1]
-                        const normalizedCostValue = Number((row.data.NormalizedCost as string).replace(currency, '').replace(' ', ''))
-                        const normalizedCost = Number.isFinite(normalizedCostValue) ? normalizedCostValue : null
-                        const itemId = row.data.ItemId
-                        const model = row.data.Model
-    
-                        // if (modelTo_localIdToColor_map && itemId) {
-                        //     const colorValue = modelTo_localIdToColor_map[Number(itemId)]
-                        //     row.data.ResourceCostRange = colorValue ? getColorRangeKeyByColorValue(colorValue) ?? colorValue : colorValue
-                        // }
-    
-                        if (!resourceCostPerGroupedTable[groupIfcClass]) {
-                            resourceCostPerGroupedTable[groupIfcClass] = { resourceCost: 0, normalizedCost: 0, currency, model }
-                        }
-                        resourceCostPerGroupedTable[groupIfcClass].resourceCost += cost
-                        addGroupedNormalizedCost(groupIfcClass, normalizedCost)
-                        groupResourceIfcClasses.add(groupIfcClass)
-    
-                        if (!resourceCostPerGroupedTable[groupElement]) {
-                            resourceCostPerGroupedTable[groupElement] = { resourceCost: 0, normalizedCost: 0, currency, model, itemId}
-                        }
-                        resourceCostPerGroupedTable[groupElement].resourceCost += cost
-                        addGroupedNormalizedCost(groupElement, normalizedCost)
-                        groupResourceElements.add(groupElement)
-    
-                        if (!resourceCostPerGroupedTable[groupResourceName]) {
-                            resourceCostPerGroupedTable[groupResourceName] = { resourceCost: 0, normalizedCost: 0, currency, model, resourceDescription: row.data.ResourceDescription, resourceUnitCost: row.data.ResourceUnitCost}
-                        }
-                        resourceCostPerGroupedTable[groupResourceName].resourceCost += cost
-                        addGroupedNormalizedCost(groupResourceName, normalizedCost)
-                        groupResourceNames.add(groupResourceName)
-                    }
+                    let resourceGroup = collectCostGroups(displayedResources, row => row.ResourceName, row => row.ResourceCost)
+                    dynamicResourceTable.groupingTransform.ElementName = (_value, row) =>
+                        [costElementKey(row.Model ?? '', row.ItemId ?? -1)]
+
                     dynamicResourceTable.dataTransform = {
-                        ResourceCost: (value, rowData) => {
-                            const { ElementName, ElementIfcClass, ResourceName } = rowData
-                            if (!ElementName && !ResourceName && ElementIfcClass) {
-                                if (value!='') return value
-                                return formatNumber_Cost(Math.round(resourceCostPerGroupedTable[ElementIfcClass]?.resourceCost*100)/100)+' '+resourceCostPerGroupedTable[ElementIfcClass]?.currency
-                            } else if (!ElementName && ResourceName && !ElementIfcClass) {
-                                if (value!='') return value
-                                return formatNumber_Cost(Math.round(resourceCostPerGroupedTable[ResourceName]?.resourceCost*100)/100)+' '+resourceCostPerGroupedTable[ResourceName]?.currency
-                            } else if (ElementName && !ResourceName && !ElementIfcClass) {
-                                if (value!='') return value
-                                const m = resourceCostPerGroupedTable[ElementName]?.model
-                                if (modelTo_localIdToColor_map && !normalizeResourceCost) {
-                                    return BUI.html`
-                                        <div style="display: flex; flex-direction:row; gap:1rem; min-width:100%">
-                                            <div style="height:1rem; width: 1rem; margin-left: 2rem; border-radius:5px; 
-                                                background-color:${modelTo_localIdToColor_map[m!]?.[Number(resourceCostPerGroupedTable[ElementName]?.itemId)]};
-                                                color:${modelTo_localIdToColor_map[m!]?.[Number(resourceCostPerGroupedTable[ElementName]?.itemId)]};">.</div>
-                                            <bim-label>${formatNumber_Cost(Math.round(resourceCostPerGroupedTable[ElementName]?.resourceCost*100)/100)+' '+resourceCostPerGroupedTable[ElementName]?.currency}</bim-label>
-                                        </div>
-                                    `
-                                } else {
-                                    return formatNumber_Cost(Math.round(resourceCostPerGroupedTable[ElementName]?.resourceCost*100)/100)+' '+resourceCostPerGroupedTable[ElementName]?.currency
-                                }
-                            } else {
-                                return formatNumber_Cost(value)
-                            }
-                        },
+                        ResourceUnitCost: (value, row, group) =>
+                            isParentRow(group) ? '' : displayAmount(value, row.Currency),
+                        ElementQuantity: (value, row, group) =>
+                            isParentRow(group) ? '' : displayAmount(value, row.QuantityUnit, 3),
+                        ResourceCost: (value, row, group) =>
+                            renderCostCell(value, row, group, subtotalResourceCost,
+                                normalizeResourceCost ? undefined : modelTo_localIdToColor_map),
                         ResourceCostRange: (value) => {
                             //if (value === 'nd') return 'nd'
-                            const colorScale = colorScaleDropdown.value[0]
+                            const colorScale = renderedPalette
                             const color = getColorByColorRangeAndColorScale(value!, colorScale) ?? noCostColor
                             return BUI.html`
                                 <div style="display: flex; flex-direction:row; gap:0.5rem; min-width:100%">
@@ -1490,73 +1298,21 @@ export function MainViewer () {
                                 </div>
                             `
                         },
-                        NormalizedCost: (value, rowData) => {
-                            const { ElementName, ElementIfcClass, ResourceName } = rowData
-                            if (!normalizeResourceCost) return value
-                            if (!ElementName && !ResourceName && ElementIfcClass) {
-                                if (value!='') return value
-                                if (resourceCostPerGroupedTable[ElementIfcClass]?.normalizedCost === null) return 'nd'
-                                return formatNumber_Cost(Math.round(resourceCostPerGroupedTable[ElementIfcClass]?.normalizedCost*100)/100)+' '+resourceCostPerGroupedTable[ElementIfcClass]?.currency
-                            } else if (!ElementName && ResourceName && !ElementIfcClass) {
-                                if (value!='') return value
-                                if (resourceCostPerGroupedTable[ResourceName]?.normalizedCost === null) return 'nd'
-                                return formatNumber_Cost(Math.round(resourceCostPerGroupedTable[ResourceName]?.normalizedCost*100)/100)+' '+resourceCostPerGroupedTable[ResourceName]?.currency
-                            } else if (ElementName && !ResourceName && !ElementIfcClass) {
-                                if (value!='') return value
-                                if (resourceCostPerGroupedTable[ElementName]?.normalizedCost === null) return 'nd'
-                                const m = resourceCostPerGroupedTable[ElementName]?.model
-                                if (modelTo_localIdToColor_map && normalizeResourceCost) {
-                                    return BUI.html`
-                                        <div style="display: flex; flex-direction:row; gap:1rem; min-width:100%">
-                                            <div style="height:1rem; width: 1rem; margin-left: 2rem; border-radius:5px; 
-                                                background-color:${modelTo_localIdToColor_map[m!]?.[Number(resourceCostPerGroupedTable[ElementName]?.itemId)]};
-                                                color:${modelTo_localIdToColor_map[m!]?.[Number(resourceCostPerGroupedTable[ElementName]?.itemId)]};">.</div>
-                                            <bim-label>${formatNumber_Cost(Math.round(resourceCostPerGroupedTable[ElementName]?.normalizedCost*100)/100)+' '+resourceCostPerGroupedTable[ElementName]?.currency}</bim-label>
-                                        </div>
-                                    `
-                                } else {
-                                    return formatNumber_Cost(Math.round(resourceCostPerGroupedTable[ElementName]?.normalizedCost*100)/100)+' '+resourceCostPerGroupedTable[ElementName]?.currency
-                                }
-                            } else {
-                                return value
-                            }
-                        },
+                        NormalizedCost: (value, row, group) =>
+                            renderCostCell(value, row, group, subtotalNormalizedCost, modelTo_localIdToColor_map),
                         NormalizedValue: (value, rowData) => {
                             const { Model, ItemId } = rowData
                             if (!Model || !ItemId) return value
                             const normalizedValue = modelTo_localIdToNormalizedValue_map[Model]?.[ItemId]
                             return normalizedValue === undefined ? 'nd' : Math.round(normalizedValue*1000)/1000
                         },
-                        ResourceDescription: (value, rowData) => {
-                            const { ElementName, ElementIfcClass, ResourceName } = rowData
-                            if (!ElementName && ResourceName && !ElementIfcClass) {
-                                if (value!='') return value
-                                return resourceCostPerGroupedTable[ResourceName]?.resourceDescription ? resourceCostPerGroupedTable[ResourceName].resourceDescription : value
-                            } else {
-                                return value
-                            }
-                        },
-                        ElementName: (value, rowData) => { //color also the total resource cost in the table with the same color of related element
-                            const { Model, ItemId } = rowData
-                            let id = ItemId
-                            let m = Model
-                            // grouped rows do not have Model and ItemId, so I need to get them from the resourceCostPerGroupedTable using the group name (value)
-                            if (!ItemId) id = Number(resourceCostPerGroupedTable[value]?.itemId)
-                            if (!Model) m = resourceCostPerGroupedTable[value]?.model
-                            return BUI.html`
-                                <bim-label
-                                    @click=${async () => {
-                                        highlighter.highlightByID("select", {[m as string]: new Set<number>([id as number])}, false, true)
-                                        const guid = await fragments.modelIdMapToGuids({[m as string]: new Set<number>([id as number])})
-                                        await navigator.clipboard.writeText(guid[0])
-                                        }}
-                                    @mouseover=${({target}:{target:BUI.Label}) => {target.style.color = "rgba(36, 241, 234, 1)"}}
-                                    @mouseleave=${({target}:{target:BUI.Label}) => {target.style.removeProperty('color')}}
-                                >${value}</bim-label>`
-                        },
-                        ResourceName: (value, rowData) => {
-                            const { ElementIfcClass, ElementName } = rowData
-                            if (!ElementName && !ElementIfcClass) {
+                        ResourceDescription: (value, row, group) =>
+                            isParentRow(group) && row.ResourceName
+                                ? resourceGroup.get(row.ResourceName)?.first.ResourceDescription ?? value : value,
+                        ElementName: (value, _row, group) => renderCostElement(value, group),
+                        ResourceName: (value, _row, group) => {
+                            const resourceRow = resourceGroup.get(value)?.first
+                            if (isParentRow(group)) {
                                 return BUI.html`
                                     <bim-label
                                         @mouseover=${({currentTarget}: {currentTarget: BUI.Label}) => {
@@ -1588,10 +1344,10 @@ export function MainViewer () {
                                         ${value}
                                         <bim-context-menu id="bim-context-menu-resource" style="max-width: 30rem; padding: 0.75rem;" class="blur-background-context-menu">
                                             <bim-label style="display: block; width:20rem; white-space: normal; overflow-wrap: break-word;">
-                                                ${resourceCostPerGroupedTable[value]?.resourceUnitCost ? `Unit Cost: ${resourceCostPerGroupedTable[value].resourceUnitCost}` : 'No unit cost available'}
+                                                ${typeof resourceRow?.ResourceUnitCost === 'number' ? `Unit Cost: ${displayAmount(resourceRow.ResourceUnitCost, resourceRow.Currency)}` : 'No unit cost available'}
                                             </bim-label>
                                             <bim-label style="display: block; width:20rem; white-space: normal; overflow-wrap: break-word;">
-                                                ${resourceCostPerGroupedTable[value]?.resourceDescription ? `Description: ${resourceCostPerGroupedTable[value].resourceDescription}` : 'No description available'}
+                                                ${resourceRow?.ResourceDescription ? `Description: ${resourceRow.ResourceDescription}` : 'No description available'}
                                             </bim-label>
                                         </bim-context-menu>
                                     </bim-label>`
@@ -1603,106 +1359,31 @@ export function MainViewer () {
     
                     dynamicResourceTable.groupedBy = ['ElementName']
                     dynamicResourceTable.columns = ['ElementName']
-                    dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue', ...resourceNormalizationHiddenColumns]
+                    dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue', ...resourceNormalizationHiddenColumns]
                     
-                    const onCreateResourceChart_IfcClass = () => {
-                        const groupIfcClassLabels = [...groupResourceIfcClasses]
-                        chartPrimary.colors = ['rgb(200, 200, 200)','rgb(138, 138, 138)']
-                        chartPrimary.transparentBackground = true
-                        chartPrimary.borderColor = 'transparent'
-                        chartPrimary.label = `${resource} resource cost per IfcClass`
-                        setChartPrimaryLabelsVisible(chartPrimaryLabelsVisible)
-                        chartPrimary.inputData = {
-                            labels: groupIfcClassLabels,
-                            datasets: {
-                                ResourceCost: groupIfcClassLabels.map((groupIfcClass) => ({
-                                    value: Math.round((resourceCostPerGroupedTable[groupIfcClass]?.resourceCost ?? 0)*100)/100
-                                }))
-                            }
+                    const showResourceChart = (group: ResourceChartGroup) => {
+                        activeChart = group
+                        const byRange = group === 'Cost range'
+                        const keys = {
+                            IfcClass: (row: dynamicResourceTableData) => row.ElementIfcClass,
+                            ElementObjectType: (row: dynamicResourceTableData) => row.ElementObjectType,
+                            Resource: (row: dynamicResourceTableData) => row.ResourceName,
+                            'Cost range': (row: dynamicResourceTableData) => modelTo_localIdToColor_map[row.Model]?.[row.ItemId] ?? 'nd',
                         }
+                        createCostChart(displayedResources, 'ResourceCost', row => row.ResourceCost, keys[group],
+                            `${resource} resource cost per ${group}`, {
+                                rangePalette: byRange ? renderedPalette : undefined,
+                                showCount: byRange,
+                            })
                     }
-    
-                    const onCreateResourceChart_Element = () => {
-                        if (modelTo_localIdToColor_map) {
-                            const resourceCostPerColor: Record<string, { items: number; cost: number }> = {}
-    
-                            for (const groupElement of groupResourceElements) {
-                                const itemId = resourceCostPerGroupedTable[groupElement]?.itemId
-                                const model = resourceCostPerGroupedTable[groupElement]?.model
-                                const color = model && itemId !== undefined ? modelTo_localIdToColor_map[model]?.[Number(itemId)] : undefined
-                                const colorKey = color ?? 'nd'
-                                if (!resourceCostPerColor[colorKey]) {
-                                    resourceCostPerColor[colorKey] = { items: 0, cost: 0 }
-                                }
-                                resourceCostPerColor[colorKey].cost += resourceCostPerGroupedTable[groupElement]?.resourceCost ?? 0
-                                resourceCostPerColor[colorKey].items += 1
-                            }
-    
-                            const orderedColorsWithValue = Object.keys(resourceCostPerColor)
-                                .map((color) => ({
-                                    color: color === 'nd' ? noCostColor : color,
-                                    rangeValue: color === 'nd' ? -1 : getNormalizedValueFromColor(color, colorscale) ?? 0,
-                                    rangeLabel: color === 'nd' ? 'nd' : getColorRangeKeyByColorValue(color)?.slice(3) ?? color,
-                                    totalCost: Math.round(resourceCostPerColor[color].cost*100)/100,
-                                    itemsNumber: resourceCostPerColor[color].items
-                                }))
-                                .sort((a, b) => b.rangeValue - a.rangeValue)
-    
-                            chartPrimary.colors = orderedColorsWithValue.length==1 ? 
-                                [orderedColorsWithValue[0].color,orderedColorsWithValue[0].color] : 
-                                orderedColorsWithValue.map(({ color }) => color)
-                            chartPrimary.transparentBackground = true
-                            chartPrimary.borderColor = 'rgba(0, 0, 0, 0.2)'
-                            chartPrimary.label = 'Total cost and Number of items per Cost range'
-                            setChartPrimaryLabelsVisible(chartPrimaryLabelsVisible)
-                            chartPrimary.inputData = {
-                                labels:  orderedColorsWithValue.map(({ rangeLabel }) => rangeLabel),
-                                datasets: {
-                                    ResourceCost: orderedColorsWithValue.map(({ totalCost }) => ({
-                                        value: totalCost
-                                    })),
-                                    NumberOfItems: orderedColorsWithValue.map(({ itemsNumber }) => ({
-                                        value: itemsNumber
-                                    }))
-                                }
-                            }
-                        } else {
-                            const groupElementsNoColor = [...groupResourceElements]
-                            chartPrimary.colors = ['rgb(200, 200, 200)','rgb(138, 138, 138)']
-                            chartPrimary.transparentBackground = true
-                            chartPrimary.borderColor = 'transparent'
-                            chartPrimary.label = `${resource} resource cost per Element`
-                            setChartPrimaryLabelsVisible(chartPrimaryLabelsVisible)
-                            chartPrimary.inputData = {
-                                labels: groupElementsNoColor,
-                                datasets: {
-                                    ResourceCost: groupElementsNoColor.map((groupElement) => ({
-                                        value: Math.round((resourceCostPerGroupedTable[groupElement]?.resourceCost ?? 0)*100)/100
-                                    }))
-                                }
-                            }
-                        }
-                    }
-    
-                    const onCreateResourceChart_Resource = () => {
-                        const groupResourceLabels = [...groupResourceNames]
-                        chartPrimary.colors = ['rgb(200, 200, 200)','rgb(138, 138, 138)']
-                        chartPrimary.transparentBackground = true
-                        chartPrimary.borderColor = 'transparent'
-                        chartPrimary.label = `${resource} resource cost per Resource`
-                        setChartPrimaryLabelsVisible(chartPrimaryLabelsVisible)
-                        chartPrimary.inputData = {
-                            labels: groupResourceLabels,
-                            datasets: {
-                                ResourceCost: groupResourceLabels.map((groupResourceName) => ({
-                                    value: Math.round((resourceCostPerGroupedTable[groupResourceName]?.resourceCost ?? 0)*100)/100
-                                }))
-                            }
-                        }
-                    }
-    
-                    onCreateResourceChart_Element()
-    
+                    const selectionFilter = createCostSelectionFilter(
+                        dynamicResourceTable, resourceTableRows, subtotalResourceCost, visible => {
+                            displayedResources = visible
+                            resourceGroup = collectCostGroups(visible, row => row.ResourceName, row => row.ResourceCost)
+                            showResourceChart(activeChart)
+                        }, signal,
+                    )
+
                     //step 7: create the panel component to show the table
                     const resourceCostPanelControls = BUI.Component.create<HTMLDivElement>(() => {
                         return BUI.html`
@@ -1711,7 +1392,7 @@ export function MainViewer () {
                                     <bim-button @click=${(e:Event) => onExpandTable(e,dynamicResourceTable)} tooltip-title=${dynamicResourceTable.expanded ? "Collapse" : "Expand" } icon=${dynamicResourceTable.expanded ? "si:expand-less-fill" : "si:expand-more-fill"} style="max-width:fit-content"></bim-button>
                                     <bim-label>Group by:</bim-label>
                                     <bim-button @click=${({target}:{target:BUI.Button}) => {
-                                        onCreateResourceChart_IfcClass()
+                                        showResourceChart('IfcClass')
                                         target.style.backgroundColor = 'var(--background-200)';
                                         document.getElementById('resource_groupby_elementName')!.style.removeProperty('background-color');
                                         document.getElementById('resource_groupby_elementObjectType')!.style.removeProperty('background-color');
@@ -1722,13 +1403,13 @@ export function MainViewer () {
                                         dynamicResourceTable.groupedBy = ['ElementIfcClass','ElementName']
                                         dynamicResourceTable.columns = ['ElementIfcClass','ElementName']
                                         normalizeResourceCost ?
-                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
-                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
+                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
+                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
                                         normalizeResourceCost ? setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups_withNormalization) : setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups)
                                         dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value
                                     }} id="resource_groupby_ifcclass" label="IFC Class" style="max-width:fit-content"></bim-button>
                                     <bim-button @click=${({target}:{target:BUI.Button}) => {
-                                        onCreateResourceChart_Element()
+                                        showResourceChart('Cost range')
                                         target.style.backgroundColor = 'var(--background-200)';
                                         document.getElementById('resource_groupby_ifcclass')!.style.removeProperty('background-color');
                                         document.getElementById('resource_groupby_resource')!.style.removeProperty('background-color');
@@ -1739,13 +1420,13 @@ export function MainViewer () {
                                         dynamicResourceTable.groupedBy = ['ElementName']
                                         dynamicResourceTable.columns = ['ElementName']
                                         normalizeResourceCost ?
-                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
-                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
+                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
+                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
                                         normalizeResourceCost ? setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups_withNormalization) : setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups)
                                         dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value
-                                    }} id="resource_groupby_elementName"  label="ElementName" style="max-width:fit-content; background-color:var(--background-200)"></bim-button>
+                                    }} id="resource_groupby_elementName"  label="Element" style="max-width:fit-content; background-color:var(--background-200)"></bim-button>
                                     <bim-button @click=${({target}:{target:BUI.Button}) => {
-                                        onCreateResourceChart_Element()
+                                        showResourceChart('ElementObjectType')
                                         target.style.backgroundColor = 'var(--background-200)';
                                         document.getElementById('resource_groupby_ifcclass')!.style.removeProperty('background-color');
                                         document.getElementById('resource_groupby_resource')!.style.removeProperty('background-color');
@@ -1756,13 +1437,13 @@ export function MainViewer () {
                                         dynamicResourceTable.groupedBy = ['ElementObjectType','ElementName']
                                         dynamicResourceTable.columns = ['ElementName']
                                         normalizeResourceCost ?
-                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
-                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
+                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
+                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
                                         normalizeResourceCost ? setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups_withNormalization) : setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups)
                                         dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value
                                     }} id="resource_groupby_elementObjectType"  label="ElementObjectType" style="max-width:fit-content"></bim-button>
                                     <bim-button @click=${({target}:{target:BUI.Button}) => {
-                                        onCreateResourceChart_Element()
+                                        showResourceChart('Cost range')
                                         target.style.backgroundColor = 'var(--background-200)';
                                         document.getElementById('resource_groupby_ifcclass')!.style.removeProperty('background-color');
                                         document.getElementById('resource_groupby_elementName')!.style.removeProperty('background-color');
@@ -1773,13 +1454,13 @@ export function MainViewer () {
                                         dynamicResourceTable.groupedBy = ['ResourceCostRange','ElementName']
                                         dynamicResourceTable.columns = ['ElementName']
                                         normalizeResourceCost ?
-                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
-                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
+                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
+                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
                                         normalizeResourceCost ? setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups_withNormalization) : setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups)
                                         dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value
                                     }} id="resource_groupby_costrange"  label="Cost Range" style="max-width:fit-content"></bim-button>
                                     <bim-button @click=${({target}:{target:BUI.Button}) => {
-                                        onCreateResourceChart_Resource()
+                                        showResourceChart('Resource')
                                         target.style.backgroundColor = 'var(--background-200)';
                                         document.getElementById('resource_groupby_ifcclass')!.style.removeProperty('background-color');
                                         document.getElementById('resource_groupby_elementName')!.style.removeProperty('background-color');
@@ -1790,8 +1471,8 @@ export function MainViewer () {
                                         dynamicResourceTable.groupedBy = ['ResourceName']
                                         dynamicResourceTable.columns = ['ResourceName']
                                         normalizeResourceCost ?
-                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ResourceName','NormalizedValue','ResourceDescription','ResourceUnitCost','ResourceCostRange'] :
-                                            dynamicResourceTable.hiddenColumns = ['Model','ItemId','GlobalId','ResourceName','NormalizedValue','ResourceDescription','ResourceUnitCost','ResourceCostRange','NormalizedCost']
+                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ResourceName','NormalizedValue','ResourceDescription','ResourceUnitCost','ResourceCostRange'] :
+                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ResourceName','NormalizedValue','ResourceDescription','ResourceUnitCost','ResourceCostRange','NormalizedCost']
                                         normalizeResourceCost ? setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_ResourceGroup_withNormalization) : setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_ResourceGroup)
                                         dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value.length > 0 ? currentVisibleColumnsResourceDropdown.value : normalizeResourceCost ? ['ResourceName', 'ElementIfcClass', 'ResourceCost', 'ElementQuantity', 'NormalizedCost'] : ['ResourceName', 'ElementIfcClass', 'ResourceCost', 'ElementQuantity']
                                     }} id="resource_groupby_resource"  label="Resource" style="max-width:fit-content"></bim-button>
@@ -1800,13 +1481,10 @@ export function MainViewer () {
                                     ${sortbyDirectionResourceCost}
                                     <bim-label>Columns:</bim-label>
                                     ${currentVisibleColumnsResourceDropdown}
-                                    <bim-label>Ghost mode:</bim-label>
+                                    <bim-label>Filter:</bim-label>
                                     <bim-button 
                                         id='ghost-mode' 
-                                        @click=${async (e:Event) => {
-                                            await onSetTransparencyToCostColor(e);
-                                            (e.target as any).label = (e.target as any).label=='Ghost' ? 'Reset' : 'Ghost'
-                                        }} 
+                                        @click=${onSetTransparencyToCostColor}
                                         label="Ghost"
                                         tooltip-text="Set transparency to non-selected items. On the side, you can set their opacity. Ghost mode works only on cost analysis colored items."
                                         style="max-width:fit-content; z-index:100">
@@ -1814,17 +1492,16 @@ export function MainViewer () {
                                     <bim-number-input
                                         id='ghost-mode-opacity' slider step="0.01"value="0.5" min="0" max="1"
                                         style="max-width:fit-content; z-index:100"
-                                        @change="${async ({ target }: { target: BUI.NumberInput }) => {
-                                            (highlighter.styles.get('color_0_02_transparent') as any).opacity = target.value;
-                                            (highlighter.styles.get('color_02_04_transparent') as any).opacity = target.value;
-                                            (highlighter.styles.get('color_04_06_transparent') as any).opacity = target.value;
-                                            (highlighter.styles.get('color_06_08_transparent') as any).opacity = target.value;
-                                            (highlighter.styles.get('color_08_1_transparent') as any).opacity = target.value;
-                                            (highlighter.styles.get('color_nd_transparent') as any).opacity = target.value;
-                                            await highlighter.updateColors()
-                                        }}">
+                                        @change=${onGhostOpacityChange}>
                                     </bim-number-input>
-                                    <bim-text-input placeholder="Search... (e.g.: value1,value2 || ColumnName1?value1,value2&ColumnName2?value3,value4)" @input=${(e:Event)=>{onMultipleValuesSearch(e,dynamicResourceTable)}} debounce="300"></bim-text-input>
+                                    <bim-button
+                                        id='filter-by-selection'
+                                        @click=${selectionFilter.onFilter}
+                                        style="max-width:fit-content; z-index:100"
+                                        icon="bx:filter-alt"
+                                        tooltip-text="Filter by the selected elements, then clear the selection. Click with no selection to reset the filter.">
+                                    </bim-button>
+                                    <bim-text-input placeholder="Search... (e.g.: value1,value2 || ColumnName1?value1,value2&ColumnName2?value3,value4)" @input=${selectionFilter.onSearch} debounce="300"></bim-text-input>
                                     <bim-button @click=${() => {onClearPanel(panelDown),onClearPanel(panelRight)}} tooltip-title='Clear Panel' icon='carbon:clean' style="max-width:fit-content; z-index:100"></bim-button>
                                 </div>
                             </div>`
@@ -1836,7 +1513,7 @@ export function MainViewer () {
                                 <div style="display:grid; grid-template-columns:80% 20%; gap:10px; margin:5px 15px 5px 15px; background-color:transparent; flex:1; height:100%; min-height:0;">
                                     <div style="display:grid; grid-template-rows:1fr 2rem; gap:2px; background-color:transparent; flex:1; height:100%; min-height:0;">
                                         ${dynamicResourceTable ? dynamicResourceTable : 'Any resource cost found for this cateogory.'}
-                                        <bim-label style="font-size:var(--bim-ui_size-sm); border-top:1px solid var(--bim-ui_bg-contrast-20); padding-left:0.5rem">TOTAL: ${formatNumber_Cost(Math.round(totalResourceCost*100)/100)} ${totalResourceCurrency}</bim-label>
+                                        ${selectionFilter.total}
                                     </div>
                                     <div style="background:none; height:90%; min-height:0;">
                                         ${chartPrimary}
@@ -1860,294 +1537,34 @@ export function MainViewer () {
     
                     document.getElementById('resource_groupby_costrange')!.click() //trigger the default grouping and coloring
                     dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value.length > 0 ? currentVisibleColumnsResourceDropdown.value : ['ResourceName','ResourceDescription','ResourceCost','ResourceUnitCost','ElementQuantity']
-
-                } else if (btn == 'Select') { //if select button is clicked
-                    highlighter.highlightByID("select", allSelectedItemsModelIdMap, false, false) //only select elements removing colors
-                    updateCountLabel({countItems: 0,countCostItems: 0,countResources: 0})
-                }
-
-            } else if (resource == IfcFileLabel_TotalCost){ //if the analysis is on total costs
-
-                const startTime_4 = performance.now() // Start timer
-
-                await highlighter.clear() //reset previous selections of highlighter
-                const model_volume_map: {[key:string]:any} = {}
-                const model_cost_map: {[key:string]:{[key: number]: number | null}} = {}
-                const model_costCount_map: {[key:string]:any} = {}
-                const model_finalNormalizationValueByItemId_map: {[key:string]:Map<number, number|undefined>} = {}
-                const getLocalId = (item: any) => item?._localId?.value as number | undefined
-                const mapItemsByLocalId = (items: any[] = []) => { // qui crea solo la mappa localId-item
-                    const itemsMap: {[key:number]:any} = {}
-                    for (const item of items) {
-                        const localId = getLocalId(item)
-                        if (typeof localId === 'number') itemsMap[localId] = item
-                    }
-                    return itemsMap
-                }
-                for (const [model,costItems] of Object.entries(filteredCostItems)){
-                    const item_totalCost_map: {[key:number]:number | null} = {}
-                    //const item_volume_map: {[key:number]:number|undefined} = {}
-                    model_costCount_map[model] = {}
-                    const costItemMeta = costItems.map((ci) => {
-                        const itemId = (((ci.Controls as any)[0] as FRAGS.ItemData)._localId as FRAGS.ItemAttribute).value as number //localId of filtered elements
-                        const costItemObjectType = ((ci['ObjectType'] as FRAGS.ItemAttribute).value as string).toUpperCase()
-                        const cvId = (ci['CostValues'] as any)[0]._localId.value ? (ci['CostValues'] as any)[0]._localId.value : 'nd'
-                        return typeof cvId === 'number' ? { itemId, costItemObjectType, cvId } : null
-                    }).filter(Boolean) as {itemId:number, costItemObjectType:string, cvId:number}[]
-
-                    const costValueIds = new Set<number>(costItemMeta.map(({ cvId }) => cvId))
-                    const costValueRecord = costValueIds.size === 0 ? null : await fragments.getData({[model]: costValueIds},{
-                        attributesDefault: true,
-                        relations: {
-                            "AppliedValue": {
-                                attributes: true,
-                                relations: false //here is the only point where could be accepted because there are only few relations to load and they are in a closed loop
-                            }
-                        }
+                    setView(dynamicResourceTable, (colors, palette) => {
+                        Object.assign(modelTo_localIdToColor_map, colors)
+                        renderedPalette = palette
+                        dynamicResourceTable.requestUpdate()
+                        if (activeChart === 'Cost range') showResourceChart(activeChart)
                     })
-                    const costValuesById = mapItemsByLocalId(costValueRecord?.[model] as any[] ?? [])
-
-                    const itemIds = new Set<number>(costItemMeta.map(({ itemId }) => itemId))
-                    const propertyNormalizationByItemId = new Map<number, number>()
-                    const attributeNormalizationByItemId = new Map<number, number>()
-                    const propertyNormalizationThenByByItemId = new Map<number, number>()
-                    const attributeNormalizationThenByByItemId = new Map<number, number>()
-                    const volumeNormalizationByItemId = new Map<number, number>()
-                    const volumeNormalizationThenByByItemId = new Map<number, number>()
-                    const numberNormalizationByItemId = new Map<number, number>()
-                    const numberNormalizationThenByByItemId = new Map<number, number>()
-
-                    if (normalization == 'Property' || normalizationThenBy == 'Property') {
-                        const pSetName = normalizationPSetName.value as string
-                        const propertyName = normalizationPropertyName.value as string
-                        const pSetNameThenBy = normalizationThenByPSetName.value as string
-                        const propertyNameThenBy = normalizationThenByPropertyName.value as string
-                        const propertyChoice = normalizationPropertyChoiceButton.label as string
-                        const propertyChoiceThenBy = normalizationThenByPropertyChoiceButton.label as string
-                        const itemsData = itemIds.size === 0 ? null : await fragments.getData({[model]: itemIds}, {
-                            attributesDefault: true,
-                            relations: {
-                                IsDefinedBy: {
-                                    attributes: true,
-                                    relations: true,
-                                },
-                                IsTypedBy: {
-                                    attributes: true,
-                                    relations: true,
-                                }
-                            },
-                        })
-                        for (const itemData of itemsData?.[model] ?? []) {
-                            const localId = getLocalId(itemData)
-                            if (typeof localId !== 'number') continue
-                            if (normalization == 'Property') {
-                                const value = await getPropertyValueForNormalization(itemData, pSetName, propertyName, model, propertyChoice)
-                                if (Number.isFinite(value)) propertyNormalizationByItemId.set(localId, value!)
-                            }
-                            if (normalizationThenBy == 'Property') {
-                                const value = await getPropertyValueForNormalization(itemData, pSetNameThenBy, propertyNameThenBy, model, propertyChoiceThenBy)
-                                if (Number.isFinite(value)) propertyNormalizationThenByByItemId.set(localId, value!)
-                            }
-                        }
-                    }
-                    if (normalization == 'Attribute' || normalizationThenBy == 'Attribute') {
-                        const attributeName = normalizationAttributeName.value as string
-                        const itemsData = itemIds.size === 0 ? null : await fragments.getData({[model]: itemIds}, {
-                            attributesDefault: true,
-                            relationsDefault: { attributes: false, relations: false }
-                        })
-                        for (const itemData of itemsData?.[model] ?? []) {
-                            const localId = getLocalId(itemData)
-                            if (typeof localId !== 'number') continue
-                            if (normalization == 'Attribute') {
-                                const value = (itemData[attributeName] as FRAGS.ItemAttribute)?.value
-                                if (Number.isFinite(value)) attributeNormalizationByItemId.set(localId, value!)
-                            }
-                            if (normalizationThenBy == 'Attribute') {
-                                const value = (itemData[attributeName] as FRAGS.ItemAttribute)?.value
-                                if (Number.isFinite(value)) attributeNormalizationThenByByItemId.set(localId, value!)
-                            }
-                        }
-                    }
-                    if (normalization == 'Volume' || normalizationThenBy == 'Volume') {
-                        for (const elemId of itemIds) {
-                            if (typeof elemId !== 'number') continue
-                            if (normalization == 'Volume') {
-                                const value = await fragments.list.get(model)?.getItemsVolume([Number(elemId)])
-                                if (Number.isFinite(value)) volumeNormalizationByItemId.set(elemId, value!)
-                            }
-                            if (normalizationThenBy == 'Volume') {
-                                const value = await fragments.list.get(model)?.getItemsVolume([Number(elemId)])
-                                if (Number.isFinite(value)) volumeNormalizationThenByByItemId.set(elemId, value!)
-                            }
-                        }
-                    }
-                    if (normalization == 'Number' || normalizationThenBy == 'Number') {
-                        for (const elemId of itemIds) {
-                            if (typeof elemId !== 'number') continue
-                            if (normalization == 'Number') {
-                                const value = Number(normalizationNumber.value as string) ? Number(normalizationNumber.value as string) : 1
-                                if (Number.isFinite(value)) numberNormalizationByItemId.set(elemId, value!)
-                            }
-                            if (normalizationThenBy == 'Number') {
-                                const value = Number(normalizationThenByNumber.value as string) ? Number(normalizationThenByNumber.value as string) : 1
-                                if (Number.isFinite(value)) numberNormalizationThenByByItemId.set(elemId, value!)
-                            }
-                        }
-                    }
-
-                    const finalNormalizationValueByItemId = new Map<number, number|undefined>()
-                    for (const { itemId, costItemObjectType, cvId } of costItemMeta){
-
-                        //create a cost count per each item
-                        model_costCount_map[model][itemId] ? model_costCount_map[model][itemId] += 1 : model_costCount_map[model][itemId] = 1
-                        const costValue = costValuesById[cvId] as any
-                        if (!costValue?.AppliedValue?.[0]?.ValueComponent) continue
-                        
-                        const costItemCost = ((costValue.AppliedValue as any)[0].ValueComponent as FRAGS.ItemAttribute).value as number | null
-
-                        let normalizationValue: number | undefined
-                        let normalizationThenByValue: number | undefined = 1
-                        if (normalizationThenBy == 'Property'){
-                            normalizationThenByValue = propertyNormalizationThenByByItemId.get(Number(itemId))
-                        } else if (normalizationThenBy == 'Attribute'){
-                            normalizationThenByValue = attributeNormalizationThenByByItemId.get(Number(itemId))
-                        } else if (normalizationThenBy == 'Volume'){
-                            normalizationThenByValue = volumeNormalizationThenByByItemId.get(Number(itemId))
-                        } else if (normalizationThenBy == 'Number'){
-                            normalizationThenByValue = numberNormalizationThenByByItemId.get(Number(itemId))
-                        }
-                        if (normalization == 'Volume'){
-                            normalizationValue = volumeNormalizationByItemId.get(Number(itemId))
-                        } else if (normalization == 'Property'){
-                            normalizationValue = propertyNormalizationByItemId.get(Number(itemId))
-                        } else if (normalization == 'Attribute'){
-                            normalizationValue = attributeNormalizationByItemId.get(Number(itemId))
-                        } else if (normalization == 'Number'){
-                            normalizationValue = numberNormalizationByItemId.get(Number(itemId))
-                        }
-
-                        let finalNormalizedCost = null
-                        let finalNormalizationValue = undefined
-                        if (normalizationOperatorOne == 'Divide' && normalizationOperatorTwo == 'Divide'){
-                            finalNormalizedCost = (normalizationValue && normalizationThenByValue && costItemCost !== null) ? costItemCost / normalizationValue / normalizationThenByValue : null
-                            finalNormalizationValue = (normalizationValue && normalizationThenByValue) ? normalizationValue * normalizationThenByValue : undefined
-                        } else if (normalizationOperatorOne == 'Divide' && normalizationOperatorTwo == 'Multiply'){
-                            finalNormalizedCost = (normalizationValue && normalizationThenByValue && costItemCost !== null) ? costItemCost / normalizationValue * normalizationThenByValue : null
-                            finalNormalizationValue = (normalizationValue && normalizationThenByValue) ? normalizationValue / normalizationThenByValue : undefined
-                        } else if (normalizationOperatorOne == 'Multiply' && normalizationOperatorTwo == 'Divide'){
-                            finalNormalizedCost = (normalizationValue && normalizationThenByValue && costItemCost !== null) ? costItemCost * normalizationValue / normalizationThenByValue : null
-                            finalNormalizationValue = (normalizationValue && normalizationThenByValue) ? normalizationThenByValue / normalizationValue : undefined
-                        } else if (normalizationOperatorOne == 'Multiply' && normalizationOperatorTwo == 'Multiply'){
-                            finalNormalizedCost = (normalizationValue && normalizationThenByValue && costItemCost !== null) ? costItemCost * normalizationValue * normalizationThenByValue : null
-                            finalNormalizationValue = (normalizationValue && normalizationThenByValue) ? 1/(normalizationValue * normalizationThenByValue) : undefined
-                        }
-
-                        finalNormalizationValueByItemId.set(Number(itemId), finalNormalizationValue)
-                        
-                        const costToAdd = normalization === 'None' ? costItemCost : finalNormalizedCost
-                        
-                        if (costItemObjectType != IfcFileLabel_CostAssignment) continue //ATTENTION!!! this value is USERDEFINED so it could be different in projects
-                        if (costToAdd === null || item_totalCost_map[itemId] === null) {
-                            item_totalCost_map[itemId] = null
-                        } else {
-                            item_totalCost_map[itemId] = (item_totalCost_map[itemId] ?? 0) + costToAdd
-                        }
-                    }
-                    if (removeNulls) {
-                        for (const [itemId, totalCost] of Object.entries(item_totalCost_map)) {
-                            if (totalCost !== null) continue
-                            delete item_totalCost_map[Number(itemId)]
-                            delete model_costCount_map[model][Number(itemId)]
-                            finalNormalizationValueByItemId.delete(Number(itemId))
-                        }
-                    }
-                    model_cost_map[model] = item_totalCost_map
-                    model_finalNormalizationValueByItemId_map[model] = finalNormalizationValueByItemId
-                    //model_volume_map[model] = item_volume_map
+                } else {
+                    const view = await onOpenElementXCostPanel({
+                        selection: matchingIds,
+                        normalization: normalized,
+                        colors: modelTo_localIdToColor_map,
+                        preparedRows: visibleData.rows,
+                    })
+                    if (!view || canceled()) return
+                    setView(view.table, view.updatePalette)
                 }
 
-                const endTime_4 = performance.now(); // End timer
-                const loadTime_4 = ((endTime_4 - startTime_4) / 1000).toFixed(2); // seconds
-                console.log(`TIME ${loadTime_4} s: whole process of getting total costs data`);
-
-                //console.log(`model_cost_map`,model_cost_map)
-
-                //normalize cost to get colors and filter according to chosen range
-                const normalized_cost: {[key:string]:{[key:string]:number}} = {}
-                let modelTo_localIdToColor_map: Record<string, Record<string, string>>
-                let modelTo_localIdToNormalizedValue_map: Record<string, Record<string, number>>
-
-                [modelTo_localIdToColor_map,modelTo_localIdToNormalizedValue_map] = normalizeAndMapToColor(numericCostsForColorScale(model_cost_map),colorscale,rangeMin,rangeMax,rangeIntervalInOut,rangeNormalOrCost)
-
-                //filter all the found elements according to the range
-                const allSelectedItemsModelIdMap = Object.fromEntries(
-                    Object.entries(model_cost_map).map(([k, v]) => [
-                        k,
-                        new Set(Object.keys(v)
-                            .map(Number)
-                            .filter(num => v[num] === null || Boolean(modelTo_localIdToColor_map[k]?.[num]))
-                        )
-                    ])
-                )
-                
-                //counts filtered elements
-                const countItems = Object.values(allSelectedItemsModelIdMap)
-                    .reduce((sum, set) => sum + set.size, 0)
-                //sums the cost items counts related to selected elements
-                const countCostItems = Object.entries(allSelectedItemsModelIdMap)
-                    .flatMap(([k, set]) =>
-                        Array.from(set)
-                        .map(id => model_costCount_map[k]?.[id] ?? 0)
-                    )
-                    .reduce((a, b) => a + b, 0);
-
-                //update counts labels
-                updateCountLabel({
-                    countItems:countItems,
-                    countCostItems:countCostItems,
-                    countResources:0
-                })
-
-                if (btn=='Color') {
-                    highlighter.highlightByID("select", {}, true, false)
-
-                    //removed homogeneous coloring because in does not make sense to use too many color shades, they will be not recognizable each other
-                    const startTime_8 = performance.now(); // Start timer
-                    //this is to color items within a range of 5 colors (faster)
-                    //for (const [model, {localIdToColor_map, normalizedValue}] of Object.entries(modelTo_localIdToColor_map_normalizedValue_map)) {
-                    const groupedColors = groupIdsByNormalizedValuePerModel(components, modelTo_localIdToNormalizedValue_map, model_cost_map, colorscale)
-                    for (const [model,localIdToColor_map] of Object.entries(groupedColors)) {
-                        const geomItems = await fragments.list.get(model)?.getItemsIdsWithGeometry()
-                        onSetTransparency({[model]:new Set(geomItems)})
-                        for (const [color,ids] of Object.entries(localIdToColor_map)) {
-                            const modelIdMap: OBC.ModelIdMap = { [model]: new Set<number>(ids.map(str => Number(str)).filter(n => !isNaN(n))) } //create the model id map
-                            highlighter.highlightByID(color,modelIdMap,false,false) //color elements using highlighter
-                        }
-                    }
-                    const endTime_8 = performance.now(); // End timer
-                    const loadTime_8 = ((endTime_8 - startTime_8) / 1000).toFixed(2); // seconds
-                    console.log(`TIME ${loadTime_8} s: color elements`)
-                    
-                    const startTime_5 = performance.now(); // Start timer
-                    const norm = ['Volume','Property','Attribute','Number'].includes(normalization) ? true : false
-                    await onOpenElementXCostPanel(allSelectedItemsModelIdMap,norm,model_finalNormalizationValueByItemId_map,modelTo_localIdToColor_map,limitToCostItemNameList)
-                    const endTime_5 = performance.now(); // End timer
-                    const loadTime_5 = ((endTime_5 - startTime_5) / 1000).toFixed(2); // seconds
-                    console.log(`TIME ${loadTime_5} s: total time to create and render cost table`);
-                    //}
-                    //document.getElementById('groupby_costrange')!.click() //trigger the click on the cost range grouping button to show colors in the table
-                    groupBy_CostRange_Btn.disabled = false
-
-                } else if (btn == 'Select') { //if select button is clicked
-                    highlighter.highlightByID("select", allSelectedItemsModelIdMap, false, false) //only select elements removing colors
-                    updateCountLabel({countItems: 0,countCostItems: 0,countResources: 0})
+                await reportColorResult(resultTable)
+            } catch (error) {
+                if (lifecycle.aborted || revision !== modelRevision
+                    || request !== (selectOnly ? selectionRequest : costRequest)) return
+                if (!selectOnly) {
+                    loadingLabel.remove()
+                    updateCountLabel({ countItems: 0, countCostItems: 0, countResources: 0 })
                 }
+                console.error('Cost analysis failed', error)
+                addOverlay(BUI.html`Cost Analysis failed. See the console for details.`, 'warning')
             }
-            
-            const endTime_tot = performance.now(); // End timer
-            const loadTime_tot = ((endTime_tot - startTime_tot) / 1000).toFixed(2); // seconds
-            console.log(`TIME ${loadTime_tot} s: total time to complete the whole process of coloring`);
         }
         // #endregion
 
@@ -2350,6 +1767,8 @@ export function MainViewer () {
 
         // #region ADVANCED COMPONENTS
         fragments.list.onItemDeleted.add(() => {
+            modelRevision++
+            cachedAnalysis = undefined
             onClearPanel(panelDown) //clear down panel
             onClearPanel(panelRight)
             updateCountLabel({countItems:0, countCostItems:0, countResources:0})
@@ -2463,8 +1882,9 @@ export function MainViewer () {
             const selection = highlighter.selection.select
             const itemsData = await fragments.getData(selection, {attributesDefault: true, relationsDefault: { attributes: false, relations: false }}) //questi sono gli attributi
             for (const [modelId, itemIdSet] of Object.entries(selection)){
+                const itemsById = mapItemsByLocalId(itemsData[modelId])
                 for (const itemId of itemIdSet){
-                    const itemData = itemsData[modelId]?.find((item: FRAGS.ItemData) => (item._localId as FRAGS.ItemAttribute).value == itemId)
+                    const itemData = itemsById[itemId]
                     if (!itemData) continue
                     for (const [itemDataEntryName,itemDataEntry] of Object.entries(itemData)){
                         if (Array.isArray(itemDataEntry)) continue
@@ -2499,8 +1919,9 @@ export function MainViewer () {
             const selection = highlighter.selection.select
             const itemsData = await fragments.getData(selection, {attributesDefault: true, relationsDefault: { attributes: true, relations: false }}) //questi sono gli attributi
             for (const [modelId, itemIdSet] of Object.entries(selection)){
+                const itemsById = mapItemsByLocalId(itemsData[modelId])
                 for (const itemId of itemIdSet){
-                    const itemData = itemsData[modelId]?.find((item: FRAGS.ItemData) => (item._localId as FRAGS.ItemAttribute).value == itemId)
+                    const itemData = itemsById[itemId]
                     if (!itemData) continue
                     for (const [itemDataEntryName,itemDataEntry] of Object.entries(itemData)){
                         if (['IsDefinedBy'].includes(itemDataEntryName)) continue
@@ -2533,8 +1954,9 @@ export function MainViewer () {
             const selection = highlighter.selection.select
             const itemsData = await fragments.getData(selection, {attributesDefault: true, relations: {'HasAssociations': { attributes: true, relations: false }}}) //mettendo false su relations è molto più veloce ma poi bisogna riusare getData per ottenere quelle relations
             for (const [modelId, itemIdSet] of Object.entries(selection)){
+                const itemsById = mapItemsByLocalId(itemsData[modelId])
                 for (const itemId of itemIdSet){
-                    const itemData = itemsData[modelId]?.find((item: FRAGS.ItemData) => (item._localId as FRAGS.ItemAttribute).value == itemId)
+                    const itemData = itemsById[itemId]
                     if (!itemData) continue
                     for (const [itemDataEntryName,itemDataEntry] of Object.entries(itemData)){
                         if (!Array.isArray(itemDataEntry)) continue
@@ -2675,8 +2097,9 @@ export function MainViewer () {
                 'IsTypedBy': {attributes: true, relations: true}
             }})
             for (const [modelId, itemIdSet] of Object.entries(selection)){
+                const itemsById = mapItemsByLocalId(itemsData[modelId])
                 for (const itemId of itemIdSet){
-                    const itemData = itemsData[modelId]?.find((item: FRAGS.ItemData) => (item._localId as FRAGS.ItemAttribute).value == itemId)
+                    const itemData = itemsById[itemId]
                     if (!itemData) continue
                     for (const [itemDataEntryName,itemDataEntry] of Object.entries(itemData)){
                         if (itemDataEntryName == 'IsDefinedBy') {
@@ -2747,8 +2170,9 @@ export function MainViewer () {
                 'IFCQUANTITYWEIGHT': 'WeightValue'
             }
             for (const [modelId, itemIdSet] of Object.entries(selection)){
+                const itemsById = mapItemsByLocalId(itemsData[modelId])
                 for (const itemId of itemIdSet){
-                    const itemData = itemsData[modelId]?.find((item: FRAGS.ItemData) => (item._localId as FRAGS.ItemAttribute).value == itemId)
+                    const itemData = itemsById[itemId]
                     if (!itemData) continue
                     for (const [itemDataEntryName,itemDataEntry] of Object.entries(itemData)){
                         if (itemDataEntryName != 'IsDefinedBy') continue
@@ -2831,7 +2255,7 @@ export function MainViewer () {
                 TotalCost: []
             }
         }
-        chartPrimary.borderColor = 'transparent'
+        chartPrimary.borderColor = 'rgba(0, 0, 0, 0.1)'
         setChartPrimaryLabelsVisible(true)
 
         const propertiesPanelSection = BUI.Component.create<BUI.PanelSection>(() => {
@@ -2844,11 +2268,10 @@ export function MainViewer () {
             highlighter.events.select.onHighlight.add((modelIdMap) => {
                 const count = Object.values(modelIdMap).reduce((sum, currentSet) => sum + currentSet.size, 0)
                 updateSelectedItemsCount({ count })
+                if (selectingAnalysis) return
                 if (count < 6){
                     //updatePropertiesTable({ modelIdMap })
-                    const currentLayout = floatingGrid.layout as any
-                    if (!currentLayout) return
-                    !currentLayout.includes('left') ? onSetLayout({ target: 'left' }) : null
+                    panelLayout.show('left')
                     onLoadAttributesTable()
                     onSetGroupingBtnColor(btn_Attributes)
                 } else {
@@ -2859,7 +2282,7 @@ export function MainViewer () {
             highlighter.events.select.onClear.add(() => {
                 //updatePropertiesTable({ modelIdMap: {} })
                 updateSelectedItemsCount({ count:0 })
-                dynamicPropertiesTable.data = []
+                if (!selectingAnalysis) dynamicPropertiesTable.data = []
             });
             fragments.list.onItemDeleted.add(() => {
                 //updatePropertiesTable({ modelIdMap: {} })
@@ -3206,9 +2629,7 @@ export function MainViewer () {
         normalizationAttributeName.style.display = 'none'
         normalizationNumber.style.display = 'none'
         normalizationPropertyChoiceButton.style.display = 'none'
-        const normalizationParametersLabel = BUI.Component.create<BUI.Label>(() => {
-            return BUI.html`<bim-label icon='gravity-ui:chart-area-stacked-normalized'>Normalization:</bim-label>`}
-        )
+
         const normalizationDropdown = BUI.Component.create<BUI.Dropdown>(
             () => BUI.html`
             <bim-dropdown name="normalizationOptions" label='Parameter one (NP1)' icon='ph:number-circle-one' style="min-width:fit-content; margin-left:1rem">
@@ -3325,6 +2746,52 @@ export function MainViewer () {
                 </bim-button>
             `
         })
+        const normalizationDiv = BUI.Component.create<HTMLDivElement>(() => {
+            return BUI.html`
+                <div class="cost-analysis-controls" inert>
+                    <div>
+                        <div style="display:flex; gap: 0.5rem; align-items:center">
+                            ${normalizationDropdown}
+                            ${normalizationPropertyChoiceButton}
+                            ${normalizationPSetName}
+                            ${normalizationPropertyName}
+                            ${normalizationAttributeName}
+                            ${normalizationNumber}
+                        </div>
+                        <div style="display:flex; gap: 0.5rem; align-items:center">
+                            ${normalizationThenByDropdown}
+                            ${normalizationThenByPropertyChoiceButton}
+                            ${normalizationThenByPSetName}
+                            ${normalizationThenByPropertyName}
+                            ${normalizationThenByAttributeName}
+                            ${normalizationThenByNumber}
+                        </div>
+                        <div style="display:flex; gap: 0.5rem; align-items:center; justify-content:space-between">
+                            <div style="display:flex; gap: 0.5rem; align-items:center">
+                                ${normalizationFormulaLabel}
+                            </div>
+                            <div style="display:flex; gap: 0.5rem; align-items:center">
+                                ${normalizationFormulaCostLabel}
+                                ${normalizationFormula_OperatorOne}
+                                ${normalizationFormula_ParameterOne}
+                                ${normalizationFormula_OperatorTwo}
+                                ${normalizationFormula_ParameterTwo}
+                            </div>
+                        </div>
+                    </div>
+                </div>`
+        })
+        const normalizationParametersCheckbox = BUI.Component.create<BUI.Checkbox>(() => {
+            return BUI.html`
+                <bim-checkbox
+                    label='Normalization'
+                    icon='gravity-ui:chart-area-stacked-normalized'
+                    @change=${({ target }: { target: BUI.Checkbox }) => {
+                        normalizationDiv.inert = !target.checked
+                    }}>
+                </bim-checkbox>`
+            }
+        )
 
         resourcesDropdown.addEventListener('change', (event) => {
             if (!event.target) return
@@ -3457,7 +2924,7 @@ export function MainViewer () {
                     tooltip-text='Click to limit the filter to the currently selected elements'
                     icon='hugeicons:cursor-circle-selection-01'
                     @change=${({ target }: { target: BUI.Checkbox }) => {
-                        ifcClassesDiv.style.display = target.value ? "none" : "flex"
+                        ifcClassesDiv.inert = target.checked
                     }}
                 >
                 </bim-checkbox>
@@ -3487,11 +2954,15 @@ export function MainViewer () {
         })
         const ifcClassesDiv = BUI.Component.create<HTMLDivElement>(() => {
             return BUI.html`
-                <div style="display:flex; justify-content:space-between">
-                    <bim-label icon='material-symbols:category-rounded'>IFC Classes</bim-label>
-                    <div style="display:flex; gap: 0.5rem; align-items:center">
-                        ${includeExcludeIfcClasses}
-                        ${categoriesDropdown}
+                <div class="cost-analysis-controls">
+                    <div>
+                        <div style="display:flex; justify-content:space-between">
+                            <bim-label icon='material-symbols:category-rounded'>IFC Classes</bim-label>
+                            <div style="display:flex; gap: 0.5rem; align-items:center">
+                                ${includeExcludeIfcClasses}
+                                ${categoriesDropdown}
+                            </div>
+                        </div>
                     </div>
                 </div>
             `
@@ -3544,36 +3015,13 @@ export function MainViewer () {
                     ${colorScaleDropdown}
                     ${resourcesDropdown}
                     ${limitToSelection}
-                    ${limitToCostItemName}
-                    ${ifcClassesDiv}
-                    ${normalizationParametersLabel}
-                    <div style="display:flex; gap: 0.5rem; align-items:center">
-                        ${normalizationDropdown}
-                        ${normalizationPropertyChoiceButton}
-                        ${normalizationPSetName}
-                        ${normalizationPropertyName}
-                        ${normalizationAttributeName}
-                        ${normalizationNumber}
+                    <div class="cost-analysis-control-group">
+                        ${limitToCostItemName}
+                        ${ifcClassesDiv}
                     </div>
-                    <div style="display:flex; gap: 0.5rem; align-items:center">
-                        ${normalizationThenByDropdown}
-                        ${normalizationThenByPropertyChoiceButton}
-                        ${normalizationThenByPSetName}
-                        ${normalizationThenByPropertyName}
-                        ${normalizationThenByAttributeName}
-                        ${normalizationThenByNumber}
-                    </div>
-                    <div style="display:flex; gap: 0.5rem; align-items:center; justify-content:space-between">
-                        <div style="display:flex; gap: 0.5rem; align-items:center">
-                            ${normalizationFormulaLabel}
-                        </div>
-                        <div style="display:flex; gap: 0.5rem; align-items:center">
-                            ${normalizationFormulaCostLabel}
-                            ${normalizationFormula_OperatorOne}
-                            ${normalizationFormula_ParameterOne}
-                            ${normalizationFormula_OperatorTwo}
-                            ${normalizationFormula_ParameterTwo}
-                        </div>
+                    <div class="cost-analysis-control-group">
+                        ${normalizationParametersCheckbox}
+                        ${normalizationDiv}
                     </div>
                     <div style="display:flex; flex-direction:row; gap: 1rem; align-items:center; justify-content:space-between">
                         <div style="display:flex; gap: 0.5rem; align-items:center">
@@ -3618,283 +3066,127 @@ export function MainViewer () {
         panelLeft.appendChild(colorResourcesPanelSection)
 
         //advanced costs functions and components
-        const onOpenElementXCostPanel = async (
-            modelIdMap:OBC.ModelIdMap|undefined=undefined,
-            normalization:boolean=false,
-            model_normalizationValueByItemId:{ [key: string]: Map<number, number | undefined>; }={},
-            modelTo_localIdToColor_map?:{[key: string]: Record<string, string>},
-            limitToCostItemNameList:string[]=[],
-            liveCostData: boolean = false
-        ) => {
+        const onOpenElementXCostPanel = async ({
+            selection: selectedIds = highlighter.selection.select ?? {},
+            normalization = false,
+            colors: modelTo_localIdToColor_map,
+            liveCostData = false,
+            preparedRows,
+        }: {
+            selection?: OBC.ModelIdMap
+            normalization?: boolean
+            colors?: ColorsByModel
+            liveCostData?: boolean
+            preparedRows?: NormalizedElementCostRow[]
+        } = {}) => {
             //clean panel
             if (!liveCostData) {
-                panelDown.innerHTML=''
-                panelDown.appendChild(loadingLabel)
-                panelDown.label = 'Element X Costs Panel'
+                if (!preparedRows) {
+                    onClearPanel(panelDown, 'Element X Costs Panel')
+                    panelDown.appendChild(loadingLabel)
+                }
     
                 currentVisibleColumnsDropdown = normalization ? visibleColumnsDropdown_classicGroups_withNormalization : visibleColumnsDropdown_classicGroups
                 setSortbyTotalCostNormalizedOption(normalization)
                 currentSortbyTotalCostDropdown.value = []
             }
 
-            //get selected elements
-            //const selection = highlighter.selection.select ? highlighter.selection.select : await getAllItems() //selection = selected items or all items
-            let selection: OBC.ModelIdMap = {}
-            if (modelIdMap != undefined){
-                selection = modelIdMap
-            } else {
-                selection = highlighter.selection.select
+            const signal = costPanel.signal
+            const selection = Object.entries(selectedIds).filter(([, ids]) => ids.size)
+            const startTime_6 = performance.now()
+            let renderedPalette = colorScaleDropdown.value[0] ?? 'gnylrd'
+            type TotalChartGroup = 'Element' | 'IfcClass' | 'ElementObjectType' | 'Cost item' | 'Cost range'
+            const elementChart: TotalChartGroup = modelTo_localIdToColor_map ? 'Cost range' : 'Element'
+            let activeChart: TotalChartGroup = elementChart
+            type DynamicCostTableData = Omit<ElementCostRow, 'Cost' | 'CostItemId' | 'ComponentsCostValues' | 'Quantity' | 'CostItemUnitCost'> & {
+                Cost: number | 'nd'
+                RowKey: number
+                CostRange: string
+                NormalizedCost: number | 'nd'
+                Quantity: number | 'nd'
+                CostItemUnitCost: number | 'nd'
             }
-            for (const key in selection) { //remove models if there is any founded cost item
-                if (selection[key] instanceof Set && selection[key].size === 0) {
-                    delete selection[key];
-                }
-            }
-            const startTime_3 = performance.now(); // Start timer
-            const selectionData = await fragments.getData(selection, {
-                        attributesDefault: true,
-                        relations: {
-                            'HasAssignments': {
-                                attributes: true,
-                                relations: false //ATTENTION: in large models the requesto for relations here could stop the viewer completely !!!
-                                //--> these relations allow to read complex attributes of cost items, i.e. cost values.
-                                // without these it is not possible to do anything, so it is necessary to take the cost item ID and re-derive the object
-                                // with getData from fragments or getItemsData from model (= fragments.list.values())
-                        }}
-                    })
-            const endTime_3 = performance.now(); // End timer
-            const loadTime_3 = ((endTime_3 - startTime_3) / 1000).toFixed(2); // seconds
-            console.log(`TIME ${loadTime_3} s: get data of selected items (within onOpenElementXCostPanel method)`)
-            //console.log('selection data: \n', selectionData)
-
-            const startTime_6 = performance.now(); // Start timer
-            // #region INITIALIZE TABLES
-            //tables types
-            type dynamicCostTableData = {
-                ElementName: string,
-                ElementObjectType: string,
-                ElementIfcClass: string,
-                Cost: number|string,
-                CostRange?: string,
-                Quantity: number|string,
-                Currency: string,
-                CostItemName: string,
-                CostItemDescription: string,
-                CostItemUnitCost: number|string,
-                ComponentsCostValues: any,
-                Model: string,
-                ItemId?: number,
-                GlobalId?: string,
-                NormalizedCost: string,
-            }
-            //tables
-            const dynamicCostTable = document.createElement("bim-table") as BUI.Table<dynamicCostTableData>
+            const dynamicCostTable = document.createElement('bim-table') as BUI.Table<DynamicCostTableData>
             dynamicCostTable.id = 'dynamicCostTable'
-            dynamicCostTable.data = [{
-                    data: {
-                        Model: '',
-                        ElementName: '',
-                        ElementObjectType: '',
-                        ElementIfcClass: '',
-                        Cost: '',
-                        NormalizedCost: '',
-                        Quantity: '',
-                        Currency: '',
-                        CostItemName: '',
-                        CostItemDescription: '',
-                        CostItemUnitCost: '',
-                        ComponentsCostValues: '',
-                        GlobalId: '',
-                    }}]
-            dynamicCostTable.data = []
             dynamicCostTable.preserveStructureOnFilter = true
             dynamicCostTable.style.borderRadius = "var(--bim-text-input--bdrs, var(--bim-ui_size-4xs))"
 
-            const liveCostDataObject: {itemModel: string, itemId: number, costItemName: string, costItemCost: number|undefined, costItemCurrency: string}[] = []
-            // #endregion
-
-            //get cost data
-            let itemId, itemGlobalId, itemName, itemObjectType, itemIfcClass, costItemName, costItemId, costItemDescription, costItemObjectType, costItemTotalCostNumber, costItemUnitBasis, costItemUnitCost //initialize variables
-            const getLocalId = (item: any) => item?._localId?.value as number | undefined
-            const mapItemsByLocalId = (items: any[] = []) => {
-                const itemsMap: {[key:number]:any} = {}
-                for (const item of items) {
-                    const localId = getLocalId(item)
-                    if (typeof localId === 'number') itemsMap[localId] = item
-                }
-                return itemsMap
+            let records: NormalizedElementCostRow[]
+            try {
+                const report = (message: string) => console.warn(message)
+                records = preparedRows ?? (await readElementCostRows(
+                    fragments, selectedIds, [], createCostReader(fragments, report), IfcFileLabel_UnitCost,
+                    !liveCostData, liveCostData ? lifecycle : signal, report,
+                )).map(row => ({ ...row, NormalizedCost: null }))
+            } catch (error) {
+                if (lifecycle.aborted || (!liveCostData && signal.aborted)) return
+                if (!liveCostData) loadingLabel.remove()
+                console.error('Could not read the selected element costs', error)
+                addOverlay(BUI.html`Could not read the selected element costs.`, 'warning')
+                return
             }
+            if ((!liveCostData && signal.aborted) || lifecycle.aborted) return
 
-            let totalCost: number = 0
-            let totalCurrency: string = ''
-
-            for (const [model,selectedItems] of Object.entries(selectionData)) { //loop over models of selected items
-                const assignedCostItemIds = new Set<number>()
-                for (const item of selectedItems) {
-                    const assignments = item['HasAssignments']
-                    if (!assignments) continue
-                    for (const costItem of Object.values(assignments) as any[]) {
-                        if (costItem?._category?.value !== 'IFCCOSTITEM') continue
-                        const assignedCostItemId = getLocalId(costItem)
-                        if (typeof assignedCostItemId === 'number') assignedCostItemIds.add(assignedCostItemId)
+            const liveCostsByModel = new Map<string, Map<number, ElementCostRow[]>>()
+            const rows: { data: DynamicCostTableData }[] = []
+            const priceComponentsByRow = new Map<number, FRAGS.ItemData[]>()
+            for (const row of records) {
+                if (!selectedIds[row.Model]?.has(row.ItemId)) continue
+                if (liveCostData) {
+                    let modelCosts = liveCostsByModel.get(row.Model)
+                    if (!modelCosts) {
+                        modelCosts = new Map()
+                        liveCostsByModel.set(row.Model, modelCosts)
                     }
-                }
-
-                const costItemsRecord = assignedCostItemIds.size === 0 ? null : await fragments.getData({[model]: assignedCostItemIds},{
-                    attributesDefault: true,
-                    relations: {
-                        'CostValues': {
-                            attributes: true,
-                            relations: false
-                        }
-                    }
-                })
-                const costItemsById = mapItemsByLocalId(costItemsRecord?.[model] as any[] ?? [])
-
-                const costValueIds = new Set<number>()
-                for (const costItem of Object.values(costItemsById)) {
-                    const costValues = (costItem as any)?.['CostValues']
-                    if (!costValues) continue
-                    for (const cv of Object.values(costValues) as any[]) {
-                        const cvId = getLocalId(cv)
-                        if (typeof cvId === 'number') costValueIds.add(cvId)
-                    }
-                }
-
-                const costValuesRecord = costValueIds.size === 0 ? null : await fragments.getData({[model]: costValueIds},{
-                    attributesDefault: true,
-                    relationsDefault: {
-                        attributes: true,
-                        relations: true //here is the only point where could be accepted because there are only few relations to load and they are in a closed loop
-                    }
-                })
-                const costValuesById = mapItemsByLocalId(costValuesRecord?.[model] as any[] ?? [])
-
-                for (const item of selectedItems) { //loop over selected items
-                    try { //needed to skip potential errors and do not interrupt the loop over items
-                        if (!item['HasAssignments']) continue //checks if item has assignments --> it could have also different assignments
-                        //item identity data
-                        itemId = (item['_localId'] as FRAGS.ItemAttribute)?.value ? (item['_localId'] as FRAGS.ItemAttribute).value : 'nd'
-                        itemGlobalId = (item['_guid'] as FRAGS.ItemAttribute)?.value ? (item['_guid'] as FRAGS.ItemAttribute).value : 'nd'
-                        itemName = (item['Name'] as FRAGS.ItemAttribute)?.value ? (item['Name'] as FRAGS.ItemAttribute).value : 'nd'
-                        itemObjectType = (item['ObjectType'] as FRAGS.ItemAttribute)?.value ? (item['ObjectType'] as FRAGS.ItemAttribute).value : 'nd'
-                        itemIfcClass = (item['_category'] as FRAGS.ItemAttribute)?.value ? (item['_category'] as FRAGS.ItemAttribute).value : 'nd'
-                        let itemTotalCost: number = 0
-                        let itemTotalCurrency: string = ''
-                        for (const [a,costItem] of Object.entries(item['HasAssignments'])){ //loop over each assignment of item
-                            let dynamicRow: BUI.TableGroupData<dynamicCostTableData> = {
-                                data: {},
-                            }
-                            dynamicRow.data.Model = model
-                            dynamicRow.data.ElementName = itemName
-                            dynamicRow.data.ElementObjectType = itemObjectType
-                            dynamicRow.data.ElementIfcClass = itemIfcClass
-                            dynamicRow.data.Model = model
-                            dynamicRow.data.ItemId = itemId
-                            dynamicRow.data.GlobalId = itemGlobalId
-                            if (costItem['_category']?.value != 'IFCCOSTITEM') continue //checks if the assignment is of IfcCostItem else go to the next one
-
-                            //cost item identity data
-                            if (limitToCostItemNameList.length > 0 && !limitToCostItemNameList.includes(costItem['Name'].value)) continue
-
-                            costItemName = dynamicRow.data.CostItemName = costItem['Name'].value ? costItem['Name'].value : 'nd'
-                            costItemDescription = dynamicRow.data.CostItemDescription = costItem['Description'].value ? costItem['Description'].value : 'nd'
-                            costItemObjectType = costItem['ObjectType'].value ? (costItem['ObjectType'].value as string).toUpperCase() : 'nd'
-
-                            costItemId = costItem['_localId'].value ? costItem['_localId'].value : 'nd'
-                            const costItemFull = typeof costItemId === 'number' ? costItemsById[costItemId] : null
-                            if (!costItemFull?.['CostValues']) continue
-
-                            for (const [b,cv] of Object.entries(costItemFull['CostValues']) as any){ //technically it will be always one when inspecting cost item as total cost
-                                
-                                const cvId = cv['_localId'].value ? cv['_localId'].value : 'nd'
-                                const costValue = (typeof cvId === 'number' ? costValuesById[cvId] : null) as any
-                                if (!costValue) continue
-
-                                //total cost of item
-                                const valueComponent = costValue['AppliedValue'][0]['ValueComponent'].value
-                                const costValueAppliedValue = (valueComponent !== undefined && valueComponent !== null) ? valueComponent : 'nd'
-                                const costValueUnitComponent = costValue['AppliedValue'][0]['UnitComponent'][0]['Currency'].value ? costValue['AppliedValue'][0]['UnitComponent'][0]['Currency'].value : 'nd'
-                                const currency = convertCurrency(costValueUnitComponent)
-                                costItemTotalCostNumber = Math.round(costValueAppliedValue*100)/100
-                                dynamicRow.data.Cost = `${costItemTotalCostNumber} ${currency}`
-                                //quantity of item
-                                const unitComponent = costValue['UnitBasis'][0]['ValueComponent'].value
-                                const costValueUnitBasis = (unitComponent !== undefined && unitComponent !== null) ? unitComponent : 'nd'
-                                const costValueUnitMeasure = costValue['UnitBasis'][0]['UnitComponent'][0]['Name'].value ? costValue['UnitBasis'][0]['UnitComponent'][0]['Name'].value : 'nd'
-                                const unitMeasure = convertUnits(costValueUnitMeasure)
-                                costItemUnitBasis = dynamicRow.data.Quantity = `${Math.round(costValueUnitBasis*1000)/1000} ${unitMeasure}`
-                                //unit cost of cost item
-                                try {
-                                    if (costValue['Components'] && (costValue['Components'][0]['Category'].value as string).toUpperCase() == IfcFileLabel_UnitCost){
-                                        const costValueUnitCostAppliedValue = costValue['Components'][0]['AppliedValue'][0]['ValueComponent'].value ? costValue['Components'][0]['AppliedValue'][0]['ValueComponent'].value : 'nd'
-                                        const costValueUnitCostUnitComponent = costValue['Components'][0]['AppliedValue'][0]['UnitComponent'][0]['Currency'].value ? costValue['Components'][0]['AppliedValue'][0]['UnitComponent'][0]['Currency'].value : 'nd'
-                                        const currency = convertCurrency(costValueUnitCostUnitComponent)
-                                        costItemUnitCost = dynamicRow.data.CostItemUnitCost = `${Math.round(costValueUnitCostAppliedValue*100)/100} ${currency}/${unitMeasure}`
-                                        dynamicRow.data.ComponentsCostValues = costValue['Components'][0]['Components']
-                                    } else {
-                                        dynamicRow.data.CostItemUnitCost = 'nd'
-                                        dynamicRow.data.ComponentsCostValues = dynamicRow.data.ComponentsCostValues = 'nd'
-                                    }
-                                } catch (error) {
-                                    console.warn('Error in finding unit cost. Error:\n',error)
-                                    dynamicRow.data.CostItemUnitCost = 'nd'
-                                    dynamicRow.data.ComponentsCostValues = dynamicRow.data.ComponentsCostValues = 'nd'
-                                }
-
-                                const normalizationValue = model_normalizationValueByItemId[model]?.get(Number(itemId))
-                                dynamicRow.data.NormalizedCost = normalization ? `${normalizationValue?formatNumber_Cost(costValueAppliedValue/normalizationValue):'nd'} ${currency}` : 'nd'
-                                dynamicRow.data.CostRange = 'nd'
-                                
-                                itemTotalCost += costValueAppliedValue //element total cost: sum of all cost item related
-                                itemTotalCurrency = currency
-                            }
-                            dynamicCostTable.data.push(dynamicRow)
-                            liveCostDataObject.push({
-                                itemModel: model,
-                                itemId: itemId,
-                                costItemName: costItemName,
-                                costItemCost: costItemTotalCostNumber,
-                                costItemCurrency: itemTotalCurrency
-                            })
-                        }
-                        totalCost += itemTotalCost
-                        totalCurrency = itemTotalCurrency
-                    } catch (error) {
-                        console.warn(error)
-                        continue //go to the next item of loop, do not interrupt the loop
-                    }
+                    const entries = modelCosts.get(row.ItemId) ?? []
+                    entries.push(row)
+                    modelCosts.set(row.ItemId, entries)
+                } else {
+                    const { ComponentsCostValues, CostItemId, ...values } = row
+                    const rowKey = rows.length
+                    priceComponentsByRow.set(rowKey, ComponentsCostValues)
+                    rows.push({ data: {
+                        ...values, RowKey: rowKey,
+                        Cost: values.Cost ?? 'nd',
+                        CostRange: getColorRangeKeyByColorValue(modelTo_localIdToColor_map?.[row.Model]?.[row.ItemId] ?? '') ?? 'nd',
+                        NormalizedCost: values.NormalizedCost ?? 'nd',
+                        Quantity: values.Quantity ?? 'nd',
+                        CostItemUnitCost: values.CostItemUnitCost ?? 'nd',
+                    } })
                 }
             }
 
             const onCreateMarker = async () => {
-                for (const model in selection) {
-                    for (const itemId of selection[model]) {
-                        const itemBBox = await fragments.getBBoxes({[model]: new Set([itemId])})
-                        const itemBBoxCenter = itemBBox[0]?.getCenter(new THREE.Vector3())
+                for (const [modelId, ids] of selection) {
+                    const model = fragments.list.get(modelId)
+                    if (!model) continue
+                    const itemIds = [...ids]
+                    const boxes = await model.getBoxes(itemIds)
+                    if (fragments.list.get(modelId) !== model) continue
+                    for (const [index, itemId] of itemIds.entries()) {
+                        const box = boxes.length === itemIds.length ? boxes[index] : (await model.getBoxes([itemId]))[0]
+                        if (!box || box.isEmpty()) continue
+                        const itemBBoxCenter = box.getCenter(new THREE.Vector3())
                         const liveCostLabel = BUI.Component.create(
                             () => BUI.html`<div style="z-index: -1000; background-color: rgba(0, 0, 0, 0.4); padding: 10px; border-radius: 5px; backdrop-filter: blur(10px)"></div>`,
                         )
-                        let totalCost = 0
-                        for (const liveCost of liveCostDataObject) {
-                            if (liveCost.itemModel === model && liveCost.itemId === itemId) {
-                                const liveCostSingleLabel = BUI.Component.create(
-                                    () => BUI.html`
-                                        <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 16px;">
-                                            <bim-label style="font-size: 12px; text-align: left;">${liveCost.costItemName}</bim-label>
-                                            <bim-label style="font-size: 12px; flex-shrink: 0; text-align: right; white-space: nowrap;">${liveCost.costItemCost?.toFixed(2)} ${liveCost.costItemCurrency}</bim-label>
-                                        </div>
-                                    `,
-                                )
-                                liveCostLabel.appendChild(liveCostSingleLabel)
-                                totalCost += liveCost.costItemCost ?? 0
-                            }
+                        const liveCosts = liveCostsByModel.get(modelId)?.get(itemId) ?? []
+                        for (const liveCost of liveCosts) {
+                            const liveCostSingleLabel = BUI.Component.create(
+                                () => BUI.html`
+                                    <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 16px;">
+                                        <bim-label style="font-size: 12px; text-align: left;">${liveCost.CostItemName}</bim-label>
+                                        <bim-label style="font-size: 12px; flex-shrink: 0; white-space: nowrap;">${displayAmount(liveCost.Cost, liveCost.Currency)}</bim-label>
+                                    </div>
+                                `,
+                            )
+                            liveCostLabel.appendChild(liveCostSingleLabel)
                         }
                         const liveTotalCostLabel = BUI.Component.create(
                             () => BUI.html`
                                 <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 16px; border-top: 1px solid rgba(255, 255, 255, 0.5); margin-top: 0.25rem">
                                     <bim-label style="font-size: 12px; text-align: left;">Total</bim-label>
-                                    <bim-label style="font-size: 12px; flex-shrink: 0; text-align: right; white-space: nowrap;">${(Math.round(totalCost * 100) / 100)?.toFixed(2)} ${totalCurrency}</bim-label>
+                                    <bim-label style="font-size: 12px; flex-shrink: 0; text-align: right; white-space: nowrap;">${formatSubtotal(subtotalCost({ data: {}, children: liveCosts.map(data => ({ data })) }))}</bim-label>
                                 </div>
                             `,
                         )
@@ -3908,14 +3200,16 @@ export function MainViewer () {
                 return
             }
 
+            if (signal.aborted) return
+            dynamicCostTable.data = rows
             const onSortbyTotalCostDropdownChange = (e: Event) => {
                 if (!e.currentTarget) return
                 const field = (e.currentTarget as BUI.Dropdown).value[0]
                 const ascending = sortbyDirectionTotalCost.icon=='meteor-icons:arrow-up' ? false : true
-                onSortDynamicTable(dynamicCostTable, field, ascending, totalCostPerGroupedTable)
+                onSortDynamicTable(dynamicCostTable, field, ascending)
             }
-            sortbyTotalCostDropdown.addEventListener('change', onSortbyTotalCostDropdownChange)
-            sortbyTotalCostDropdown_withNormalization.addEventListener('change', onSortbyTotalCostDropdownChange)
+            sortbyTotalCostDropdown.addEventListener('change', onSortbyTotalCostDropdownChange, { signal })
+            sortbyTotalCostDropdown_withNormalization.addEventListener('change', onSortbyTotalCostDropdownChange, { signal })
             const onVisibleColumnsChange = (e: Event) => {
                 const dropdown = e.currentTarget as BUI.Dropdown
                 const checkedFields = [...dropdown.value]
@@ -3923,18 +3217,12 @@ export function MainViewer () {
                 dynamicCostTable.data = [...dynamicCostTable.data]
                 dynamicCostTable.requestUpdate()
             }
-            visibleColumnsDropdown_classicGroups.addEventListener('change', (e) => {
-                onVisibleColumnsChange(e)
-            })
-            visibleColumnsDropdown_classicGroups_withNormalization.addEventListener('change', (e) => {
-                onVisibleColumnsChange(e)
-            })
-            visibleColumnsDropdown_CostItemGroup.addEventListener('change', (e) => {
-                onVisibleColumnsChange(e)
-            })
-            visibleColumnsDropdown_CostItemGroup_withNormalization.addEventListener('change', (e) => {
-                onVisibleColumnsChange(e)
-            })
+            for (const dropdown of [
+                visibleColumnsDropdown_classicGroups,
+                visibleColumnsDropdown_classicGroups_withNormalization,
+                visibleColumnsDropdown_CostItemGroup,
+                visibleColumnsDropdown_CostItemGroup_withNormalization,
+            ]) dropdown.addEventListener('change', onVisibleColumnsChange, { signal })
             const sortbyDirectionTotalCost = BUI.Component.create<BUI.Dropdown>(
                 () => BUI.html`
                     <bim-button icon='meteor-icons:arrow-up' style="max-width:fit-content; z-index:100" tooltip-text='Ascending or descending order'
@@ -3943,99 +3231,22 @@ export function MainViewer () {
                             const button = e.currentTarget as BUI.Button
                             button.icon = button.icon=='meteor-icons:arrow-up' ? 'meteor-icons:arrow-down' : 'meteor-icons:arrow-up'
                             const ascending = button.icon=='meteor-icons:arrow-up' ? false : true
-                            onSortDynamicTable(dynamicCostTable, currentSortbyTotalCostDropdown.value[0], ascending,totalCostPerGroupedTable)
+                            onSortDynamicTable(dynamicCostTable, currentSortbyTotalCostDropdown.value[0], ascending)
                         }}">
                     </bim-button>`,
             )
 
-            const totalCostPerGroupedTable: {[group: string]: {cost: number, normalizedCost: number | null, quantity: number, currency: string, um: string, model:string, numberOfCostItems?: number, numberOfItems?: number, itemId?: number, costItemUnitCost?: string|number, costItemDescription?: string, ComponentsValue?: any}} = {}
-            const addGroupedNormalizedCost = (group: string, value: number | null) => {
-                const current = totalCostPerGroupedTable[group].normalizedCost
-                totalCostPerGroupedTable[group].normalizedCost = current === null || value === null ? null : current + value
-            }
-            const groupIfcClasses = new Set<string>()
-            const groupElements = new Set<string>()
-            const groupCostItems = new Set<string>()
-            const itemsCache = new Set<number>()
-            for (const row of dynamicCostTable.data){
-                const groupIfcClass = row.data.ElementIfcClass
-                const groupElement = row.data.ElementName
-                const groupCostItem = row.data.CostItemName
-                if (!groupIfcClass || !groupElement || !groupCostItem) continue
-                const cost = Number((row.data.Cost as string).split(' ')[0])
-                const quantity = Number((row.data.Quantity as string).split(' ')[0])
-                const currency = (row.data.Cost as string).split(' ')[1]
-                const normalizedCostValue = Number((row.data.NormalizedCost as string).replace(currency, '').replace(' ', ''))
-                const normalizedCost = Number.isFinite(normalizedCostValue) ? normalizedCostValue : null
-                const um = (row.data.Quantity as string).split(' ')[1] //unit of measure
-                const itemId = row.data.ItemId
-                const model = row.data.Model
-
-                if (modelTo_localIdToColor_map && itemId && model) {
-                    const colorValue = modelTo_localIdToColor_map[model]?.[Number(itemId)]
-                    row.data.CostRange = colorValue ? getColorRangeKeyByColorValue(colorValue) ?? colorValue : 'nd'
-                }
-
-                if (!model) continue
-                if (!totalCostPerGroupedTable[groupIfcClass]) {
-                    totalCostPerGroupedTable[groupIfcClass] = { cost: 0, normalizedCost: 0, quantity: 0, currency, um, model, numberOfCostItems: 0, numberOfItems: 0, itemId}
-                }
-                totalCostPerGroupedTable[groupIfcClass].cost += cost
-                totalCostPerGroupedTable[groupIfcClass].numberOfCostItems! += 1
-                if (!itemsCache.has(Number(itemId))) {
-                    totalCostPerGroupedTable[groupIfcClass].numberOfItems! += 1
-                    itemsCache.add(Number(itemId))
-                }
-                addGroupedNormalizedCost(groupIfcClass, normalizedCost)
-                groupIfcClasses.add(groupIfcClass)
-
-                if (!totalCostPerGroupedTable[groupElement]) {
-                    totalCostPerGroupedTable[groupElement] = { cost: 0, normalizedCost: 0, quantity: 0, currency, um, model, itemId}
-                }
-                totalCostPerGroupedTable[groupElement].cost += cost
-                addGroupedNormalizedCost(groupElement, normalizedCost)
-                groupElements.add(groupElement)
-
-                if (!totalCostPerGroupedTable[groupCostItem]) {
-                    totalCostPerGroupedTable[groupCostItem] = { cost: 0, normalizedCost: 0, quantity: 0, currency, um, model, costItemUnitCost: row.data.CostItemUnitCost, costItemDescription: row.data.CostItemDescription, ComponentsValue: row.data.ComponentsCostValues }
-                }
-                totalCostPerGroupedTable[groupCostItem].cost += cost
-                addGroupedNormalizedCost(groupCostItem, normalizedCost)
-                totalCostPerGroupedTable[groupCostItem].quantity += quantity
-                groupCostItems.add(groupCostItem)
-            }
+            let displayedCosts = rows.map(row => row.data)
+            let costItemGroups = collectCostGroups(displayedCosts, row => row.CostItemName, row => row.Cost)
+            dynamicCostTable.groupingTransform.ElementName = (_value, row) =>
+                [costElementKey(row.Model ?? '', row.ItemId ?? -1)]
 
             dynamicCostTable.dataTransform = {
-                Cost: (value, rowData) => {
-                    const { ElementName, ElementIfcClass, CostItemName } = rowData
-                    if (!ElementName && !CostItemName && ElementIfcClass) {
-                        if (value!='') return value
-                        return formatNumber_Cost(Math.round(totalCostPerGroupedTable[ElementIfcClass]?.cost*100)/100)+' '+totalCostPerGroupedTable[ElementIfcClass]?.currency
-                    } else if (!ElementName && CostItemName && !ElementIfcClass) {
-                        if (value!='') return value
-                        return formatNumber_Cost(Math.round(totalCostPerGroupedTable[CostItemName]?.cost*100)/100)+' '+totalCostPerGroupedTable[CostItemName]?.currency
-                    } else if (ElementName && !CostItemName && !ElementIfcClass) {
-                        if (value!='') return value
-                        const m = totalCostPerGroupedTable[ElementName]?.model // this is needed only here because the Element grouping is the only one with colors
-                        if (modelTo_localIdToColor_map && !normalization) {
-                            return BUI.html`
-                                <div style="display: flex; flex-direction:row; gap:1rem; min-width:100%">
-                                    <div style="height:1rem; width: 1rem; margin-left: 2rem; border-radius:5px; 
-                                        background-color:${modelTo_localIdToColor_map[m!]?.[Number(totalCostPerGroupedTable[ElementName]?.itemId)]};
-                                        color:${modelTo_localIdToColor_map[m!]?.[Number(totalCostPerGroupedTable[ElementName]?.itemId)]};">.</div>
-                                    <bim-label>${formatNumber_Cost(Math.round(totalCostPerGroupedTable[ElementName]?.cost*100)/100)+' '+totalCostPerGroupedTable[ElementName]?.currency}</bim-label>
-                                </div>
-                            `
-                        } else {
-                            return formatNumber_Cost(Math.round(totalCostPerGroupedTable[ElementName]?.cost*100)/100)+' '+totalCostPerGroupedTable[ElementName]?.currency
-                        }
-                    } else {
-                        return formatNumber_Cost(value)
-                    }
-                },
+                Cost: (value, row, group) =>
+                    renderCostCell(value, row, group, subtotalCost, normalization ? undefined : modelTo_localIdToColor_map),
                 CostRange: (value) => {
                     //if (value === 'nd') return 'nd'
-                    const colorScale = colorScaleDropdown.value[0]
+                    const colorScale = renderedPalette
                     const color = getColorByColorRangeAndColorScale(value!, colorScale) ?? noCostColor
                     return BUI.html`
                         <div style="display: flex; flex-direction:row; gap:0.5rem; min-width:100%">
@@ -4046,84 +3257,29 @@ export function MainViewer () {
                         </div>
                     `
                 },
-                NormalizedCost: (value, rowData) => {
-                    const { ElementName, ElementIfcClass, CostItemName } = rowData
-                    if (!ElementName && !CostItemName && ElementIfcClass) {
-                        if (value!='') return value
-                        if (totalCostPerGroupedTable[ElementIfcClass]?.normalizedCost === null) return 'nd'
-                        return formatNumber_Cost(Math.round(totalCostPerGroupedTable[ElementIfcClass]?.normalizedCost*100)/100)+' '+totalCostPerGroupedTable[ElementIfcClass]?.currency
-                    } else if (!ElementName && CostItemName && !ElementIfcClass) {
-                        if (value!='') return value
-                        if (totalCostPerGroupedTable[CostItemName]?.normalizedCost === null) return 'nd'
-                        return formatNumber_Cost(Math.round(totalCostPerGroupedTable[CostItemName]?.normalizedCost*100)/100)+' '+totalCostPerGroupedTable[CostItemName]?.currency
-                    } else if (ElementName && !CostItemName && !ElementIfcClass) {
-                        if (value!='') return value
-                        if (totalCostPerGroupedTable[ElementName]?.normalizedCost === null) return 'nd'
-                        const m = totalCostPerGroupedTable[ElementName]?.model // this is needed only here because the Element grouping is the only one with colors
-                        if (modelTo_localIdToColor_map && normalization) {
-                            return BUI.html`
-                                <div style="display: flex; flex-direction:row; gap:1rem; min-width:100%">
-                                    <div style="height:1rem; width: 1rem; margin-left: 2rem; border-radius:5px; 
-                                        background-color:${modelTo_localIdToColor_map[m!]?.[Number(totalCostPerGroupedTable[ElementName]?.itemId)]};
-                                        color:${modelTo_localIdToColor_map[m!]?.[Number(totalCostPerGroupedTable[ElementName]?.itemId)]};">.</div>
-                                    <bim-label>${formatNumber_Cost(Math.round(totalCostPerGroupedTable[ElementName]?.normalizedCost*100)/100)+' '+totalCostPerGroupedTable[ElementName]?.currency}</bim-label>
-                                </div>
-                            `
-                        } else {
-                            return formatNumber_Cost(Math.round(totalCostPerGroupedTable[ElementName]?.normalizedCost*100)/100)+' '+totalCostPerGroupedTable[ElementName]?.currency
-                        }
-                    } else {
-                        return value
-                    }
-                },
-                Quantity: (value, rowData) => {
-                    const { ElementName, ElementIfcClass, CostItemName } = rowData
-                    if (!ElementName && CostItemName && !ElementIfcClass) {
-                        if (value!='') return value
-                        return formatNumber_Cost(Math.round(totalCostPerGroupedTable[CostItemName]?.quantity*100)/100)+' '+totalCostPerGroupedTable[CostItemName]?.um
-                    } else {
-                        return formatNumber_Cost(value)
-                    }
-                },
-                CostItemUnitCost: (value, rowData) => {
-                    const { ComponentsCostValues, CostItemName, CostItemDescription, CostItemUnitCost } = rowData
-                    if (CostItemUnitCost == 'nd' || !CostItemUnitCost) return value
+                NormalizedCost: (value, row, group) =>
+                    renderCostCell(value, row, group, subtotalNormalizedCost, modelTo_localIdToColor_map),
+                Quantity: (value, row, group) => isParentRow(group) ? '' : displayAmount(value, row.QuantityUnit, 3),
+                CostItemUnitCost: (value, rowData, group) => {
+                    if (isParentRow(group)) return ''
+                    const { RowKey, CostItemName, CostItemDescription, CostItemUnitCost, CostItemUnitCurrency, QuantityUnit } = rowData
+                    if (typeof CostItemUnitCost !== 'number') return displayAmount(value)
+                    const label = unitCostLabel(CostItemUnitCost, CostItemUnitCurrency, QuantityUnit)
                     return BUI.html`
                     <bim-button
-                        label=${value}
+                        label=${label}
                         style="background-color:rgba(0,0,0,0.1)"
-                        @click=${() => {
-                            onOpenPriceAnalysis(ComponentsCostValues, CostItemName, CostItemDescription, CostItemUnitCost)
-                            }}
-                        >
-                    </bim-button>
-                    `
+                        @click=${() => onOpenPriceAnalysis(priceComponentsByRow.get(RowKey ?? -1), CostItemName, CostItemDescription, label)}
+                    ></bim-button>`
                 },
-                ElementName: (value, rowData) => { //color also the total resource cost in the table with the same color of related element
-                    const { Model, ItemId } = rowData
-                    let id = ItemId
-                    let m = Model
-                    // grouped rows do not have Model and ItemId, so I need to get them from the totalCostPerGroupedTable using the group name (value)
-                    if (!ItemId) id = Number(totalCostPerGroupedTable[value]?.itemId)
-                    if (!Model) m = totalCostPerGroupedTable[value]?.model
-                    return BUI.html`
-                        <bim-label
-                            @click=${async () => {
-                                highlighter.highlightByID("select", {[m as string]: new Set<number>([id as number])}, false, true)
-                                const guid = await fragments.modelIdMapToGuids({[m as string]: new Set<number>([id as number])})
-                                await navigator.clipboard.writeText(guid[0])
-                                }}
-                            @mouseover=${({target}:{target:BUI.Label}) => {target.style.color = "rgba(36, 241, 234, 1)"}}
-                            @mouseleave=${({target}:{target:BUI.Label}) => {target.style.removeProperty('color')}}
-                        >${value}</bim-label>`
-                },
-                CostItemName: (value, rowData) => {
-                    const { ElementIfcClass, ElementName } = rowData
-                    if (!ElementName && !ElementIfcClass) {
+                ElementName: (value, _row, group) => renderCostElement(value, group),
+                CostItemName: (value, _row, group) => {
+                    const costItem = costItemGroups.get(value)?.first
+                    if (costItem && isParentRow(group)) {
                         return BUI.html`
                             <bim-button icon='famicons:open-outline' tooltip-text='Open Price Analysis' style='max-width:fit-content; margin-right:0.2rem; z-index:100'
                                 @click=${() => {
-                                    onOpenPriceAnalysis(totalCostPerGroupedTable[value]?.ComponentsValue, value, totalCostPerGroupedTable[value]?.costItemDescription, totalCostPerGroupedTable[value]?.costItemUnitCost)
+                                    onOpenPriceAnalysis(priceComponentsByRow.get(costItem.RowKey), value, costItem.CostItemDescription, unitCostLabel(costItem.CostItemUnitCost, costItem.CostItemUnitCurrency, costItem.QuantityUnit))
                                 }}
                             ></bim-button>
                             <bim-label
@@ -4156,10 +3312,10 @@ export function MainViewer () {
                                 ${value}
                                 <bim-context-menu id="bim-context-menu-resource" style="max-width: 30rem; padding: 0.75rem;">
                                     <bim-label style="display: block; width:20rem; white-space: normal; overflow-wrap: break-word;">
-                                        ${totalCostPerGroupedTable[value]?.costItemUnitCost ? `Unit Cost: ${totalCostPerGroupedTable[value].costItemUnitCost}` : 'No unit cost available'}
+                                        ${typeof costItem.CostItemUnitCost === 'number' ? `Unit Cost: ${unitCostLabel(costItem.CostItemUnitCost, costItem.CostItemUnitCurrency, costItem.QuantityUnit)}` : 'No unit cost available'}
                                     </bim-label>
                                     <bim-label style="display: block; width:20rem; white-space: normal; overflow-wrap: break-word;">
-                                        ${totalCostPerGroupedTable[value]?.costItemDescription ? `Description: ${totalCostPerGroupedTable[value].costItemDescription}` : 'No description available'}
+                                        ${costItem.CostItemDescription ? `Description: ${costItem.CostItemDescription}` : 'No description available'}
                                     </bim-label>
                                 </bim-context-menu>
                             </bim-label>`
@@ -4172,113 +3328,36 @@ export function MainViewer () {
             dynamicCostTable.groupedBy = ['ElementName']
             dynamicCostTable.columns = ['ElementName']
             normalization ? 
-                dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
-                dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
+                dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
+                dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
             normalization ? 
                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value.length > 0 ? currentVisibleColumnsDropdown.value : ['CostItemName','CostItemDescription','Cost','Quantity','CostItemUnitCost','NormalizedCost'] :
                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value.length > 0 ? currentVisibleColumnsDropdown.value : ['CostItemName','CostItemDescription','Cost','Quantity','CostItemUnitCost']
 
-            const onCreateChart_IfcClass = () => {
-                const groupIfcClassLabels = [...groupIfcClasses]
-                chartPrimary.colors = ['rgb(200, 200, 200)','rgb(138, 138, 138)','rgb(138, 138, 138)']
-                chartPrimary.transparentBackground = true
-                chartPrimary.borderColor = 'rgba(0, 0, 0, 0.2)'
-                chartPrimary.label = 'Total cost per IfcClass'
-                setChartPrimaryLabelsVisible(chartPrimaryLabelsVisible)
-                chartPrimary.inputData = {
-                    labels: groupIfcClassLabels,
-                    datasets: {
-                        TotalCost: groupIfcClassLabels.map((groupIfcClass) => ({
-                            value: Math.round((totalCostPerGroupedTable[groupIfcClass]?.cost ?? 0)*100)/100
-                        })),
-                        NumberOfItems:groupIfcClassLabels.map((groupIfcClass) => ({
-                            value: totalCostPerGroupedTable[groupIfcClass]?.numberOfItems ?? 0
-                        })),
-                        // NumberOfCostItems:groupIfcClassLabels.map((groupIfcClass) => ({
-                        //     value: totalCostPerGroupedTable[groupIfcClass]?.numberOfCostItems ?? 0
-                        // }))
-                    }
+            const showTotalChart = (group: TotalChartGroup) => {
+                activeChart = group
+                const byRange = group === 'Cost range'
+                const keys = {
+                    Element: (row: DynamicCostTableData) => costElementKey(row.Model, row.ItemId),
+                    IfcClass: (row: DynamicCostTableData) => row.ElementIfcClass,
+                    ElementObjectType: (row: DynamicCostTableData) => row.ElementObjectType,
+                    'Cost item': (row: DynamicCostTableData) => row.CostItemName,
+                    'Cost range': (row: DynamicCostTableData) => modelTo_localIdToColor_map?.[row.Model]?.[row.ItemId] ?? 'nd',
                 }
+                createCostChart(displayedCosts, 'TotalCost', row => row.Cost, keys[group],
+                    `Total cost per ${group}`, {
+                        rangePalette: byRange ? renderedPalette : undefined,
+                        showCount: byRange || group === 'IfcClass',
+                        elementLabel: group === 'Element' ? row => row.ElementName : undefined,
+                    })
             }
-            const onCreateChart_Element = () => {
-                if (modelTo_localIdToColor_map) {
-                    const totalCostPerColor: Record<string, {items:number, cost:number}> = {}
-                    for (const groupElement of groupElements) {
-                        const itemId = totalCostPerGroupedTable[groupElement]?.itemId
-                        const model = totalCostPerGroupedTable[groupElement]?.model
-                        if (!model || !itemId) continue
-                        const color = itemId !== undefined ? modelTo_localIdToColor_map[model]?.[Number(itemId)] : undefined
-                        const colorKey = color ?? 'nd'
-                        totalCostPerColor[colorKey] = totalCostPerColor[colorKey] ? totalCostPerColor[colorKey] : { items: 0, cost: 0 }
-                        totalCostPerColor[colorKey].cost = (totalCostPerColor[colorKey].cost ?? 0) + (totalCostPerGroupedTable[groupElement]?.cost ?? 0)
-                        totalCostPerColor[colorKey].items = (totalCostPerColor[colorKey].items ?? 0) + 1
-                    }
+            showTotalChart(activeChart)
+            const selectionFilter = createCostSelectionFilter(dynamicCostTable, rows, subtotalCost, visible => {
+                displayedCosts = visible
+                costItemGroups = collectCostGroups(visible, row => row.CostItemName, row => row.Cost)
+                showTotalChart(activeChart)
+            }, signal)
 
-                    const [colorscale] = colorScaleDropdown.value ? colorScaleDropdown.value : 'gnylrd'
-                    const orderedColorsWithValue = Object.keys(totalCostPerColor)
-                        .map((color) => ({
-                            color: color === 'nd' ? noCostColor : color,
-                            rangeValue: color === 'nd' ? -1 : getNormalizedValueFromColor(color, colorscale) ?? 0,
-                            rangeLabel: color === 'nd' ? 'nd' : getColorRangeKeyByColorValue(color)?.slice(3) ?? color,
-                            totalCost: Math.round(totalCostPerColor[color].cost*100)/100,
-                            itemsNumber: totalCostPerColor[color].items
-                        }))
-                        .sort((a, b) => b.rangeValue - a.rangeValue)
-
-                    chartPrimary.colors = orderedColorsWithValue.length==1 ? 
-                        [orderedColorsWithValue[0].color,orderedColorsWithValue[0].color] : 
-                        orderedColorsWithValue.map(({ color }) => color)
-                    chartPrimary.transparentBackground = true
-                    chartPrimary.borderColor = 'rgba(0, 0, 0, 0.2)'
-                    chartPrimary.label = 'Total cost and Number of items per Cost range'
-                    setChartPrimaryLabelsVisible(chartPrimaryLabelsVisible)
-                    chartPrimary.inputData = {
-                        labels:  orderedColorsWithValue.map(({ rangeLabel }) => rangeLabel),
-                        datasets: {
-                            TotalCost: orderedColorsWithValue.map(({ totalCost }) => ({
-                                value: totalCost
-                            })),
-                            NumberOfItems: orderedColorsWithValue.map(({ itemsNumber }) => ({
-                                value: itemsNumber
-                            }))
-                        }
-                    }
-                } else {
-                    const groupElementsNoColor = [...groupElements]
-                    chartPrimary.colors = ['rgb(200, 200, 200)','rgb(138, 138, 138)']
-                    chartPrimary.transparentBackground = true
-                    chartPrimary.borderColor = 'transparent'
-                    chartPrimary.label = 'Total cost per Element'
-                    setChartPrimaryLabelsVisible(chartPrimaryLabelsVisible)
-                    chartPrimary.inputData = {
-                        labels: groupElementsNoColor,
-                        datasets: {
-                            TotalCost: groupElementsNoColor.map((groupElement) => ({
-                                value: Math.round((totalCostPerGroupedTable[groupElement]?.cost ?? 0)*100)/100
-                            }))
-                        }
-                    }
-                }
-            }
-            const onCreateChart_CostItem = () => {
-                const groupCostItemLabels = [...groupCostItems]
-                chartPrimary.colors = ['rgb(200, 200, 200)','rgb(138, 138, 138)']
-                chartPrimary.transparentBackground = true
-                chartPrimary.borderColor = 'transparent'
-                chartPrimary.label = 'Total cost per Cost item'
-                setChartPrimaryLabelsVisible(chartPrimaryLabelsVisible)
-                chartPrimary.inputData = {
-                    labels: groupCostItemLabels,
-                    datasets: {
-                        TotalCost: groupCostItemLabels.map((groupCostItem) => ({
-                            value: Math.round((totalCostPerGroupedTable[groupCostItem]?.cost ?? 0)*100)/100
-                        }))
-                    }
-                }
-            }
-
-            onCreateChart_Element()
-            
             const elementXCostPanelControls = BUI.Component.create<HTMLDivElement>(() => {
                 return BUI.html`
                     <div style=${BUI.styleMap({display:'flex', flexDirection:'column', gap:'10px', margin:'10px 10px 5px 10px'})}>
@@ -4286,7 +3365,7 @@ export function MainViewer () {
                             <bim-button @click=${(e:Event) => onExpandTable(e,dynamicCostTable)} tooltip-title=${dynamicCostTable.expanded ? "Collapse" : "Expand"} icon=${dynamicCostTable.expanded ? "si:expand-less-fill" : "si:expand-more-fill"} style="max-width:fit-content; z-index:100"></bim-button>
                             <bim-label>Group by:</bim-label>
                             <bim-button @click=${({target}:{target:BUI.Button}) => {
-                                onCreateChart_IfcClass()
+                                showTotalChart('IfcClass')
                                 target.style.backgroundColor = 'var(--background-200)';
                                 document.getElementById('groupby_elementName')!.style.removeProperty('background-color');
                                 document.getElementById('groupby_elementObjectType')!.style.removeProperty('background-color');
@@ -4298,13 +3377,13 @@ export function MainViewer () {
                                 dynamicCostTable.groupedBy = ['ElementIfcClass','ElementName']
                                 dynamicCostTable.columns = ['ElementIfcClass','ElementName']
                                 normalization ?
-                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementIfcClass','Currency','ElementName','CostRange'] :
-                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementIfcClass','Currency','ElementName','NormalizedCost','CostRange']
+                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementIfcClass','Currency','ElementName','CostRange'] :
+                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementIfcClass','Currency','ElementName','NormalizedCost','CostRange']
                                 normalization ? setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups_withNormalization) : setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups)
                                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value
                             }} id="groupby_ifcclass" label="IFC Class" style="max-width:fit-content"></bim-button>
                             <bim-button @click=${({target}:{target:BUI.Button}) => {
-                                onCreateChart_Element()
+                                showTotalChart(elementChart)
                                 target.style.backgroundColor = 'var(--background-200)';
                                 document.getElementById('groupby_ifcclass')!.style.removeProperty('background-color');
                                 document.getElementById('groupby_elementObjectType')!.style.removeProperty('background-color');
@@ -4316,13 +3395,13 @@ export function MainViewer () {
                                 dynamicCostTable.groupedBy = ['ElementName']
                                 dynamicCostTable.columns = ['ElementName']
                                 normalization ? 
-                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
-                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
+                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
+                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
                                 normalization ? setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups_withNormalization) : setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups)
                                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value
-                            }} id="groupby_elementName" label="ElementName" style="max-width:fit-content; background-color:var(--background-200)"></bim-button>
+                            }} id="groupby_elementName" label="Element" style="max-width:fit-content; background-color:var(--background-200)"></bim-button>
                             <bim-button @click=${({target}:{target:BUI.Button}) => {
-                                onCreateChart_Element()
+                                showTotalChart('ElementObjectType')
                                 target.style.backgroundColor = 'var(--background-200)';
                                 document.getElementById('groupby_ifcclass')!.style.removeProperty('background-color');
                                 document.getElementById('groupby_costitem')!.style.removeProperty('background-color');
@@ -4334,13 +3413,13 @@ export function MainViewer () {
                                 dynamicCostTable.groupedBy = ['ElementObjectType','ElementName']
                                 dynamicCostTable.columns = ['ElementName']
                                 normalization ? 
-                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
-                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
+                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
+                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
                                 normalization ? setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups_withNormalization) : setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups)
                                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value
                             }} id="groupby_elementObjectType" label="ElementObjectType" style="max-width:fit-content"></bim-button>
                             <bim-button @click=${({target}:{target:BUI.Button}) => {
-                                onCreateChart_Element()
+                                showTotalChart('Cost range')
                                 target.style.backgroundColor = 'var(--background-200)';
                                 document.getElementById('groupby_ifcclass')!.style.removeProperty('background-color');
                                 document.getElementById('groupby_costitem')!.style.removeProperty('background-color');
@@ -4352,13 +3431,13 @@ export function MainViewer () {
                                 dynamicCostTable.groupedBy = ['CostRange','ElementName']
                                 dynamicCostTable.columns = ['ElementName']
                                 normalization ? 
-                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
-                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
+                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
+                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
                                 normalization ? setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups_withNormalization) : setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups)
                                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value
-                            }} id="groupby_costrange" ${BUI.ref((el) => {groupBy_CostRange_Btn = el as BUI.Button})} tooltip-text="Enabled only for cost analysis coloured panel" label="Cost Range" style="max-width:fit-content; z-index:100"></bim-button>
+                            }} id="groupby_costrange" ?disabled=${!modelTo_localIdToColor_map} tooltip-text="Enabled only for cost analysis coloured panel" label="Cost Range" style="max-width:fit-content; z-index:100"></bim-button>
                             <bim-button @click=${({target}:{target:BUI.Button}) => {
-                                onCreateChart_CostItem()
+                                showTotalChart('Cost item')
                                 target.style.backgroundColor = 'var(--background-200)';
                                 document.getElementById('groupby_ifcclass')!.style.removeProperty('background-color');
                                 document.getElementById('groupby_elementName')!.style.removeProperty('background-color');
@@ -4370,8 +3449,8 @@ export function MainViewer () {
                                 dynamicCostTable.groupedBy = ['CostItemName']
                                 dynamicCostTable.columns = ['CostItemName']
                                 normalization ?
-                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','CostItemDescription','CostItemUnitCost','CostItemName','Currency','CostRange'] :
-                                    dynamicCostTable.hiddenColumns = ['ComponentsCostValues','Model','ItemId','GlobalId','CostItemDescription','CostItemUnitCost','CostItemName','Currency','NormalizedCost','CostRange']
+                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','CostItemDescription','CostItemUnitCost','CostItemName','Currency','CostRange'] :
+                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','CostItemDescription','CostItemUnitCost','CostItemName','Currency','NormalizedCost','CostRange']
                                 normalization ? setVisibleColumnsDropdown(visibleColumnsDropdown_CostItemGroup_withNormalization) : setVisibleColumnsDropdown(visibleColumnsDropdown_CostItemGroup)
                                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value.length > 0 ?
                                     currentVisibleColumnsDropdown.value :
@@ -4386,13 +3465,10 @@ export function MainViewer () {
                             ${sortbyDirectionTotalCost}
                             <bim-label>Columns:</bim-label>
                             ${currentVisibleColumnsDropdown}
-                            <bim-label>Ghost mode:</bim-label>
+                            <bim-label>Filter:</bim-label>
                             <bim-button 
                                 id='ghost-mode' 
-                                @click=${async (e:Event) => {
-                                    await onSetTransparencyToCostColor(e);
-                                    (e.target as any).label = (e.target as any).label=='Ghost' ? 'Reset' : 'Ghost'
-                                }} 
+                                @click=${onSetTransparencyToCostColor}
                                 label="Ghost"
                                 tooltip-text="Set transparency to non-selected items. On the side, you can set their opacity. Ghost mode works only on cost analysis colored items."
                                 style="max-width:fit-content; z-index:100">
@@ -4400,17 +3476,16 @@ export function MainViewer () {
                             <bim-number-input
                                 id='ghost-mode-opacity' slider step="0.01" value="0.5" min="0" max="1"
                                 style="max-width:fit-content; z-index:100"
-                                @change="${async ({ target }: { target: BUI.NumberInput }) => {
-                                    (highlighter.styles.get('color_0_02_transparent') as any).opacity = target.value;
-                                    (highlighter.styles.get('color_02_04_transparent') as any).opacity = target.value;
-                                    (highlighter.styles.get('color_04_06_transparent') as any).opacity = target.value;
-                                    (highlighter.styles.get('color_06_08_transparent') as any).opacity = target.value;
-                                    (highlighter.styles.get('color_08_1_transparent') as any).opacity = target.value;
-                                    (highlighter.styles.get('color_nd_transparent') as any).opacity = target.value;
-                                    await highlighter.updateColors()
-                                }}">
+                                @change=${onGhostOpacityChange}>
                             </bim-number-input>
-                            <bim-text-input placeholder="Search... (e.g.: value1,value2 || ColumnName1?value1,value2&ColumnName2?value3,value4)" @input=${(e:Event)=>{onMultipleValuesSearch(e,dynamicCostTable)}} debounce="300"></bim-text-input>
+                            <bim-button
+                                id='filter-by-selection'
+                                @click=${selectionFilter.onFilter}
+                                style="max-width:fit-content; z-index:100"
+                                icon="bx:filter-alt"
+                                tooltip-text="Filter by the selected elements, then clear the selection. Click with no selection to reset the filter.">
+                            </bim-button>
+                            <bim-text-input placeholder="Search... (e.g.: value1,value2 || ColumnName1?value1,value2&ColumnName2?value3,value4)" @input=${selectionFilter.onSearch} debounce="300"></bim-text-input>
                             <bim-button @click=${() => {onClearPanel(panelDown),onClearPanel(panelRight)}} tooltip-title='Clear Panel' icon='carbon:clean' style="max-width:fit-content; z-index:100"></bim-button>
                             <bim-button tooltip-text="Click on item's name to add it to the selection" icon='majesticons:lightbulb-shine' style="max-width:fit-content; z-index:100; background:none; background-color:transparent !important"></bim-button>
                         </div>
@@ -4424,7 +3499,7 @@ export function MainViewer () {
                     <div style="display:grid; grid-template-columns:80% 20%; gap:10px; margin:5px 15px 5px 15px; background-color:transparent; flex:1; height:100%; min-height:0;">
                         <div style="display:grid; grid-template-rows:1fr 2rem; gap:2px; background-color:transparent; flex:1; height:100%; min-height:0;">
                             ${dynamicCostTable}
-                            <bim-label style="font-size:var(--bim-ui_size-sm); border-top:1px solid var(--bim-ui_bg-contrast-20); padding-left:0.5rem">TOTAL: ${formatNumber_Cost(Math.round(totalCost*100)/100)} ${totalCurrency}</bim-label>
+                            ${selectionFilter.total}
                         </div>
                         <div style="background:none; height:90%; min-height:0;">
                             ${chartPrimary}
@@ -4445,27 +3520,35 @@ export function MainViewer () {
 
             hasCostItemsCheck ? panelDown.appendChild(elementXCostPanelControls) : null
             hasCostItemsCheck ? panelDown.appendChild(elementXCostPanel) : panelDown.appendChild(noCostItemsLabel)
-            const gridLayout = floatingGrid.layout as any
-            if (!gridLayout.includes('down')){
-                onSetLayout({target:'down'})
-            }
+            panelLayout.show('down')
 
             const endTime_6 = performance.now(); // End timer
             const loadTime_6 = ((endTime_6 - startTime_6) / 1000).toFixed(2); // seconds
             console.log(`TIME ${loadTime_6} s: only create and append the cost table (within onOpenElementXCostPanel method)`);
-            return dynamicCostTable
+            return {
+                table: hasCostItemsCheck ? dynamicCostTable : undefined,
+                updatePalette(colors: ColorsByModel, palette: string) {
+                    if (modelTo_localIdToColor_map) Object.assign(modelTo_localIdToColor_map, colors)
+                    renderedPalette = palette
+                    dynamicCostTable.requestUpdate()
+                    if (activeChart === 'Cost range') showTotalChart(activeChart)
+                },
+            }
         }
 
-        const onOpenPriceAnalysis = (resourcesCostValues: any, unitCostName:any, unitCostDescription: any, unitCost: any) => {
+        const onOpenPriceAnalysis = (resourcesCostValues: FRAGS.ItemData[] | undefined, unitCostName: string | undefined,
+            unitCostDescription: string | undefined, unitCost: string) => {
             //reset panel to update with new values
             panelRight.innerHTML = ''
             panelRight.label = 'Price Analysis'
             //table type
             type PriceAnalysisTableData = {
-                Name: string;
-                Cost: string;
-                Quantity: string;
-                Category: string;
+                Name: string
+                Cost: number | 'nd'
+                Currency: string
+                Quantity: number | 'nd'
+                Unit: string
+                Category: string
             }
             //general unit cost info
             const unitCostInfo = BUI.Component.create<HTMLDivElement>(() => {
@@ -4488,60 +3571,40 @@ export function MainViewer () {
                 `
             })
             //price analysis table creation
-            if (resourcesCostValues){
+            if (Array.isArray(resourcesCostValues) && resourcesCostValues.length) {
                 const priceAnalysisTable = document.createElement("bim-table") as BUI.Table<PriceAnalysisTableData>
-                priceAnalysisTable.data = [
-                    {
-                        data: {
-                            Name: '',
-                            Cost: '',
-                            Quantity: '',
-                            Category: ''
-                        },
-                    },
-                ]
-                priceAnalysisTable.data = [] //reset table to remove the previous empty line
+                priceAnalysisTable.hiddenColumns = ['Currency', 'Unit']
                 priceAnalysisTable.preserveStructureOnFilter = true
                 priceAnalysisTable.style.borderRadius = "var(--bim-text-input--bdrs, var(--bim-ui_size-4xs))"
                 priceAnalysisTable.style.padding = '5px'
-                //loop over component of cost item extracting data
-                for (const component of resourcesCostValues){
-                    let row: BUI.TableGroupData<PriceAnalysisTableData> = {
-                        data: {},
-                    }
-                    row.data.Name = component['Name'] ? component['Name'].value : component['Description'] ? component['Description'].value : 'nd'
-                    row.data.Category = component['Category'] ? (component['Category'].value as string).toUpperCase() : 'nd'
-                    const valueComponent = component['AppliedValue'][0]['ValueComponent'].value
-                    const unitComponent = component['AppliedValue'][0]['UnitComponent'][0]['Currency'].value
-                    row.data.Cost = `${Math.round(valueComponent*1000)/1000} ${convertCurrency(unitComponent)}`
-                    const unitBasisValueComponent = component['UnitBasis'][0]['ValueComponent'].value
-                    const unitBasisUnitComponent = component['UnitBasis'][0]['UnitComponent'][0]['Name'].value
-                    row.data.Quantity = `${Math.round(unitBasisValueComponent*1000)/1000} ${convertUnits(unitBasisUnitComponent)}`
-                    priceAnalysisTable.data.push(row)
+                priceAnalysisTable.dataTransform = {
+                    Cost: (value, row) => displayAmount(value, row.Currency, 3),
+                    Quantity: (value, row) => displayAmount(value, row.Unit, 3),
                 }
+                priceAnalysisTable.data = resourcesCostValues.map(component => {
+                    const applied = relatedItems(component, 'AppliedValue')[0]
+                    const basis = relatedItems(component, 'UnitBasis')[0]
+                    const cost = attributeValue(applied, 'ValueComponent')
+                    const quantity = attributeValue(basis, 'ValueComponent')
+                    return { data: {
+                        Name: String(attributeValue(component, 'Name') || attributeValue(component, 'Description') || 'nd'),
+                        Category: String(attributeValue(component, 'Category') || 'nd').toUpperCase(),
+                        Cost: finiteCost(cost) ?? ('nd' as const),
+                        Currency: currencyOf(applied),
+                        Quantity: finiteCost(quantity) ?? ('nd' as const),
+                        Unit: convertUnits(String(attributeValue(relatedItems(basis, 'UnitComponent')[0], 'Name') || '')),
+                    } }
+                })
                 //append table to the panel
                 panelRight.appendChild(priceAnalysisTable)
             } else {
                 panelRight.appendChild(noPriceAnalysisDiv)
             }
             //update grid layout if panel is closed
-            const gridLayout = floatingGrid.layout as any
-            if (!gridLayout.includes('right')){
-                onSetLayout({target:'right'})
-            }
+            panelLayout.show('right')
         }
         
         //FLOATING GRID TO HOST THE TOOLBAR
-        const floatingGrid = BUI.Component.create<BUI.Grid>(() => {
-            return BUI.html`
-                <bim-grid
-                    floating
-                    style="padding: 5px; gap: 5px">
-                </bim-grid>
-            `;
-        })
-        floatingGrid.resizeableAreas = true
-
         //TOOLBAR COMPONENT
         const toolbar = BUI.Component.create<BUI.Toolbar>(() => {
             return BUI.html`
@@ -4572,7 +3635,7 @@ export function MainViewer () {
                         id='world'
                         icon="tabler:world-cog"
                         tooltip-title="Scene Visibility Settings"
-                        @click=${onSetLayout}>
+                        @click=${onTogglePanel}>
                     </bim-button>
                     <bim-button
                         id='screenshot'
@@ -4659,31 +3722,19 @@ export function MainViewer () {
                         id="left"
                         icon="mynaui:panel-left-open"
                         tooltip-title="Open left panel"
-                        @click=${({target}: { target: BUI.Button}) => {
-                            onSetLayout({target: target.id})
-                            target.icon = target.icon?.includes('open') ? 'mynaui:panel-left-close' : 'mynaui:panel-left-open'
-                            target.tooltipTitle = target.tooltipTitle?.includes('Open') ? 'Close left panel' : 'Open left panel'
-                        }}>
+                        @click=${onTogglePanel}>
                     </bim-button>
                     <bim-button
                         id="down"
                         icon="mynaui:panel-bottom-open"
                         tooltip-title="Open bottom panel"
-                        @click=${({target}: { target: BUI.Button}) => {
-                            onSetLayout({target: target.id})
-                            target.icon = target.icon?.includes('open') ? 'mynaui:panel-bottom-close' : 'mynaui:panel-bottom-open'
-                            target.tooltipTitle = target.tooltipTitle?.includes('Open') ? 'Close bottom panel' : 'Open bottom panel'
-                        }}>
+                        @click=${onTogglePanel}>
                     </bim-button>
                     <bim-button
                         id="right"
                         icon="mynaui:panel-right-open"
                         tooltip-title="Open right panel"
-                        @click=${({target}: { target: BUI.Button}) => {
-                            onSetLayout({target: target.id})
-                            target.icon = target.icon?.includes('open') ? 'mynaui:panel-right-close' : 'mynaui:panel-right-open'
-                            target.tooltipTitle = target.tooltipTitle?.includes('Open') ? 'Close right panel' : 'Open right panel'
-                        }}>
+                        @click=${onTogglePanel}>
                     </bim-button>
                 </bim-toolbar-section>
                 <bim-toolbar-section label="Selection">
@@ -4767,7 +3818,6 @@ export function MainViewer () {
                         icon="fontisto:dollar"
                         @click=${async ()=>{
                             await onOpenElementXCostPanel()
-                            groupBy_CostRange_Btn.disabled = true
                         }}
                     ></bim-button>
                     <bim-button
@@ -4778,7 +3828,7 @@ export function MainViewer () {
                             marker.getWorldMarkerList(world).forEach((markerId) => {
                                 marker.delete(markerId.key)
                             });
-                            await onOpenElementXCostPanel(undefined,undefined,undefined,undefined,undefined,true)
+                            await onOpenElementXCostPanel({ liveCostData: true })
                         }}
                     ></bim-button>
                 </bim-toolbar-section>
@@ -4786,160 +3836,42 @@ export function MainViewer () {
             `;
         })
 
-        const panelDownHeight = '50%'
-        const panelLeftWidth = '30%'
-        const panelRightWidth = '25%'
-        const left_right = {
-                template: `
-                    "panelLeft toolbar panelRight" auto
-                    "panelLeft empty panelRight" 1fr
-                    /${panelLeftWidth} 1fr ${panelRightWidth}
-                `,
-                elements: {
-                    panelLeft,
-                    panelRight,
-                    toolbar
-                }
-            }
-        const left_down = {
-                template: `
-                    "panelLeft toolbar" auto
-                    "panelLeft empty" 1fr
-                    "panelLeft panelDown" ${panelDownHeight}
-                    /${panelLeftWidth} 1fr
-                `,
-                elements: {
-                    panelLeft,
-                    panelDown,
-                    toolbar
-                }
-            }
-        const right_down = {
-                template: `
-                    "toolbar panelRight" auto
-                    "empty panelRight" 1fr
-                    "panelDown panelRight" ${panelDownHeight}
-                    /1fr ${panelRightWidth}
-                `,
-                elements: {
-                    panelRight,
-                    panelDown,
-                    toolbar
-                }
-            }
-        const left_down_right = {
-            template: `
-                "panelLeft toolbar panelRight" auto
-                "panelLeft empty panelRight" 1fr
-                "panelLeft panelDown panelDown" ${panelDownHeight}
-                /${panelLeftWidth} 1fr ${panelRightWidth}
-            `,
-            elements: {
-                panelLeft,
-                panelRight,
-                panelDown,
-                toolbar
-            }
-        }
-        //GRID LAYOUT
-        floatingGrid.layouts = {
-            main: {
-                template: `
-                    "toolbar" auto
-                    "empty" 1fr
-                    /1fr
-                `,
-                elements: {
-                    toolbar
+        const panelLayout = createViewerPanelLayout(
+            { left: panelLeft, right: panelRight, down: panelDown, world: panelWorldSettings },
+            toolbar,
+            isOpen => {
+                const icons = { left: 'left', right: 'right', down: 'bottom' }
+                for (const [id, side] of Object.entries(icons)) {
+                    const button = toolbar.querySelector<BUI.Button>('#' + id)
+                    if (!button) continue
+                    const shown = isOpen(id as ViewerPanel)
+                    button.icon = 'mynaui:panel-' + side + (shown ? '-close' : '-open')
+                    button.tooltipTitle = (shown ? 'Close ' : 'Open ') + side + ' panel'
                 }
             },
-            world: {
-                template: `
-                    "toolbar panelWorldSettings" auto
-                    "empty panelWorldSettings" 1fr
-                    /1fr ${panelRightWidth}
-                `,
-                elements: {
-                    panelWorldSettings,
-                    toolbar
-                }
-            },
-            left: {
-                template: `
-                    "panelLeft toolbar" auto
-                    "panelLeft empty" 1fr
-                    /${panelLeftWidth} 1fr
-                `,
-                elements: {
-                    panelLeft,
-                    toolbar
-                }
-            },
-            right: {
-                template: `
-                    "toolbar panelRight" auto
-                    "empty panelRight" 1fr
-                    /1fr ${panelRightWidth}
-                `,
-                elements: {
-                    panelRight,
-                    toolbar
-                }
-            },
-            down: {
-                template: `
-                    "toolbar" auto
-                    "empty" 1fr
-                    "panelDown" ${panelDownHeight}
-                    /1fr
-                `,
-                elements: {
-                    panelDown,
-                    toolbar
-                }
-            },
-            leftright: left_right,
-            rightleft: left_right,
-            leftdown: left_down,
-            downleft: left_down,
-            rightdown: right_down,
-            downright: right_down,
-            leftdownright: left_down_right,
-            leftrightdown: left_down_right,
-            rightdownleft: left_down_right,
-            rightleftdown: left_down_right,
-            downrightleft: left_down_right,
-            downleftright: left_down_right,
-        }
-        floatingGrid.layout = "main" as any //set active layout
-
-        const viewerContainer = document.getElementById('main-viewer') as HTMLElement
-        if (!viewerContainer) return
-        viewerContainer.appendChild(floatingGrid) //append grid to the viewer container
+        )
+        container.appendChild(panelLayout.element)
         // #endregion
         
         //stats board
-        const stats = new Stats()
-        stats.showPanel(2)
-        document.body.append(stats.dom)
-        stats.dom.style.position = "fixed"
-        stats.dom.style.left = "0px"
-        stats.dom.style.bottom = "0px"
-        stats.dom.style.top = "unset"
-        stats.dom.style.right = "unset"
-        stats.dom.style.zIndex = "999" // z-index visibile sopra altri elementi, se necessario
-        stats.dom.style.display = devElementsVisibility
-        world.renderer.onBeforeUpdate.add(() => stats.begin())
-        world.renderer.onAfterUpdate.add(() => stats.end())
+        if (devMode) {
+            const stats = new Stats()
+            stats.showPanel(2)
+            document.body.append(stats.dom)
+            Object.assign(stats.dom.style, { position: 'fixed', left: '0px', bottom: '0px', top: 'unset', right: 'unset', zIndex: '999' })
+            world.renderer.onBeforeUpdate.add(() => stats.begin())
+            world.renderer.onAfterUpdate.add(() => stats.end())
+            lifecycle.addEventListener('abort', () => stats.dom.remove(), { once: true })
+        }
     }
 
     //#region FINAL PART
     React.useEffect(() => {
-        setViewer() //set the viewer, devMode default = false
+        const lifecycle = new AbortController()
+        void setViewer(lifecycle.signal)
         return () => {
-            if (components) {
-                components.dispose()
-            }
+            lifecycle.abort()
+            components.dispose()
         }
     }, [])
 
