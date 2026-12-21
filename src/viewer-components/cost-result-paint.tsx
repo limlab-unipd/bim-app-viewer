@@ -1,7 +1,15 @@
-import type { Chart, Panel, Table, TableChildren, TableGroup } from '@thatopen/ui'
+import type { Chart, Panel, Table, TableChildren, TableGroup, TableRowData } from '@thatopen/ui'
 
-function visibleRowsRendered(container: TableChildren<any>, top: number, bottom: number): boolean {
-    const groups = container.shadowRoot?.querySelectorAll<TableGroup<any>>('bim-table-group')
+// Waiting for a paint only requires the viewport and column metadata, regardless of row shape.
+export type ResultTable = Pick<Table,
+    'isConnected' | 'getBoundingClientRect' | 'clientHeight' | 'shadowRoot' | 'updateComplete'> & {
+    readonly value: readonly unknown[]
+    readonly columns: readonly { name: string }[]
+    readonly hiddenColumns: readonly string[]
+}
+
+function visibleRowsRendered(container: TableChildren<TableRowData>, top: number, bottom: number): boolean {
+    const groups = container.shadowRoot?.querySelectorAll<TableGroup<TableRowData>>('bim-table-group')
     if (!groups?.length) return !container.data.length
 
     // Skip groups above the viewport without traversing the entire table.
@@ -29,7 +37,7 @@ function visibleRowsRendered(container: TableChildren<any>, top: number, bottom:
     return true
 }
 
-function visibleTableRendered(table?: Table<any>) {
+function visibleTableRendered(table?: ResultTable) {
     if (!table?.isConnected || !table.value.length) return true
     if (!table.columns.some(column => !table.hiddenColumns.includes(column.name))) return true
     const rect = table.getBoundingClientRect()
@@ -42,7 +50,7 @@ function visibleTableRendered(table?: Table<any>) {
     const headerRect = header?.getBoundingClientRect()
     if (header && headerRect && headerRect.top < bottom && headerRect.bottom > Math.max(0, rect.top)
         && !header.shadowRoot?.querySelector('bim-table-cell')) return false
-    const body = root?.querySelector<TableChildren<any>>('bim-table-children')
+    const body = root?.querySelector<TableChildren<TableRowData>>('bim-table-children')
     if (!body) return false
     const top = Math.max(0, rect.top, header?.parentElement?.getBoundingClientRect().bottom ?? 0)
     return top >= bottom || visibleRowsRendered(body, top, bottom)
@@ -50,7 +58,7 @@ function visibleTableRendered(table?: Table<any>) {
 
 export async function waitForCostResultPaint(
     panel: Panel,
-    table: Table<any> | undefined,
+    table: ResultTable | undefined,
     chart: Chart,
     isCurrent: () => boolean,
 ) {

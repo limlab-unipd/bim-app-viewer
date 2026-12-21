@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="title">
+  <title id="title">BIM App Viewer</title>
+  <defs>
+    <linearGradient id="tower" x1="0" y1="0" x2="0.35" y2="1">
+      <stop stop-color="#278bff"/>
+      <stop offset="1" stop-color="#1746e5"/>
+    </linearGradient>
+    <linearGradient id="orbit" gradientUnits="userSpaceOnUse" x1="7" y1="101" x2="116" y2="66">
+      <stop stop-color="#2249e8"/>
+      <stop offset=".52" stop-color="#088aff"/>
+      <stop offset="1" stop-color="#00d9ee"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#tower)" d="M42 19.3 65 6v91.7q-5 1.1-10 1.6V43.5l-13-7.4Z"/>
+  <path fill="#5942ce" d="M68 6 79 12.4v35.1l-11 6.4Z"/>
+  <path fill="#11d9c4" d="M17 48 36 37v11.5l-19 11ZM17 64 36 53v11.5l-19 11ZM17 80 36 69v11.5l-19 11ZM18.5 95.1 36 85v14.8q-10-.8-17.5-4.7Z"/>
+  <path fill="#00b6b5" d="M36 37 52 46.2v11.5l-16-9.2ZM36 53 52 62.2v11.5l-16-9.2ZM36 69 52 78.2v11.5l-16-9.2ZM36 85 52 94.2v5.5q-8 .7-16 .1Z"/>
+  <path fill="#ffb31a" d="m68 58 8-4.6v11L68 69Zm0 15.5 8-4.6v11l-8 4.6ZM68 89l8-4.6v10.1l-8 2.5Z"/>
+  <path fill="#ff634d" d="m79 51.7 3-1.7 20 11.5v11L82 61l-3 1.7Zm0 15.5 3-1.7 20 11.5v2.2l-6.1 5.3L82 76.5l-3 1.7Zm0 15.5 3-1.7 10.7 6.1Q86 91 79 93.5Z"/>
+  <path fill="url(#orbit)" d="M16 73C-2 89 0 111 25 118 47 125 86 115 108 94 129 74 132 51 96 44 116 53 119 68 101 83 79 102 44 108 23 101 10 96 9 84 16 73Z"/>
+</svg>

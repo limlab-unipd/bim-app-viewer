@@ -3,6 +3,7 @@
 /* General settings */
 :root{
     --primary: #760000;
+    --page-background: #12192b;
     --background: rgba(59, 60, 79, 0.89);
     --background-100: rgba(94, 95, 131, 0.95);
     --background-200: rgba(47, 48, 123, 0.95);
@@ -108,10 +109,75 @@ body {
     height: calc(100vh / var(--page-zoom));
 }
 .home-shell {
-    background-image: linear-gradient(rgba(20, 20, 20, 0.1), rgba(20, 20, 20, 0.1)), url('/PNG/home-image-3.png');
-    background-size: cover;
-    background-position: left;
-    background-repeat: no-repeat;
+    position: relative;
+    background: var(--page-background);
+}
+
+@keyframes page-enter {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+
+@keyframes content-enter {
+    from { opacity: 0; transform: translateY(12px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+.sidebar-titles {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+}
+
+.sidebar-title {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding-top: .5rem;
+    font-weight: lighter;
+    color: rgba(224, 224, 224, .75);
+    text-transform: uppercase;
+}
+
+.sidebar-title span {
+    font-family: 'Orbitron', monospace;
+    transition-property: opacity;
+    transition-timing-function: ease-out;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    /* Keep the live sidebar lettering independent of the page crossfade. */
+    .sidebar-titles {
+        view-transition-name: sidebar-titles;
+    }
+
+    ::view-transition-old(sidebar-titles) {
+        display: none;
+    }
+
+    ::view-transition-new(sidebar-titles) {
+        animation: none;
+    }
+
+    ::view-transition-old(root),
+    ::view-transition-new(root) {
+        animation-duration: 300ms;
+        animation-timing-function: ease-in-out;
+    }
+
+    @supports not selector(::view-transition-new(root)) {
+        .app-layout > :not(#menu-sidebar-div),
+        .home-shell > :not(#menu-sidebar-div) {
+            animation: page-enter 300ms ease-out;
+        }
+    }
+
+    .info-card {
+        animation: content-enter 400ms ease-out backwards;
+    }
 }
 
 .bar-side{
@@ -143,6 +209,61 @@ body {
     right: 0;
     bottom: 0;
     z-index: 0;
+}
+
+.viewer-status {
+    position: absolute;
+    inset: 0 0 0 3.5rem;
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 1rem;
+    padding: 1.5rem;
+    text-align: center;
+    color: #e2f2fc;
+    background: radial-gradient(ellipse at center, #172f46, var(--page-background) 70%);
+}
+
+.viewer-status path {
+    fill: #203e56;
+    stroke: #74e6e2;
+    stroke-width: 1.5;
+    stroke-linejoin: round;
+}
+
+.viewer-status p, .viewer-status h2 {
+    max-width: 30rem;
+    font: 1rem/1.6 Orbitron, sans-serif;
+}
+
+.viewer-status[role="alert"] p {
+    font-family: Nunito, sans-serif;
+}
+
+.viewer-status button {
+    padding: .6rem 1rem;
+    border: 0;
+    border-radius: .5rem;
+    color: var(--page-background);
+    background: #74e6e2;
+    font-size: 1rem;
+    cursor: pointer;
+}
+
+@keyframes viewer-load {
+    0%, 70%, 100% { transform: translateY(0); }
+    35% { transform: translateY(-7px); fill: #34848e; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .viewer-status[role="status"] path {
+        animation: viewer-load 1.5s ease-in-out infinite;
+    }
+
+    .viewer-status path:nth-child(2) { animation-delay: 120ms; }
+    .viewer-status path:nth-child(3) { animation-delay: 240ms; }
 }
 
 .viewer-panel-layout {
@@ -225,18 +346,6 @@ body {
     margin-top: 1rem;
 }
 
-.home-title{
-    font-size: clamp(2rem, 7vw, 7rem);
-    font-weight: normal;
-}
-
-.home-description{
-    letter-spacing: 0.1rem;
-    font-family: Orbitron, sans-serif;
-}
-
-
-
 input[type="range"]::-webkit-slider-thumb {
     pointer-events: all;
     width: 16px;
@@ -255,6 +364,13 @@ input[type="range"]::-moz-range-thumb {
     cursor: pointer;
 }
 
+
+.info-version {
+    margin-top: .5rem;
+    color: #74e6e2;
+    font: .9rem Orbitron, sans-serif;
+    letter-spacing: .08rem;
+}
 
 .info-card{
     background-color: rgba(255, 255, 255, 0.08);
@@ -293,6 +409,33 @@ input[type="range"]::-moz-range-thumb {
     font-family: 'Nunito';
     font-size: 1.15rem;
     color:rgb(255, 255, 255);
+}
+#contacts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .25rem;
+}
+#contacts a {
+    display: inline-flex;
+    align-items: center;
+    gap: .5rem;
+    padding: .5rem .75rem;
+    border-radius: .5rem;
+    color: rgb(239, 239, 239);
+    font: 700 1.15rem 'Nunito', sans-serif;
+    letter-spacing: .05rem;
+    text-decoration: none;
+}
+#contacts bim-icon {
+    pointer-events: none;
+}
+#contacts a:hover,
+#contacts a:focus-visible {
+    background-color: var(--hover);
+}
+#contacts a:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
 }
 .survey-card{
     background-color: rgba(255, 255, 255, 0.08);
@@ -333,27 +476,154 @@ input[type="range"]::-moz-range-thumb {
     -webkit-backdrop-filter: blur(10px);
 }
 
+.viewer-panel-layout > bim-panel {
+    background-color: color-mix(in srgb, var(--panel-background, #000) var(--panel-opacity, 40%), transparent);
+    backdrop-filter: blur(var(--panel-blur, 10px));
+    -webkit-backdrop-filter: blur(var(--panel-blur, 10px));
+}
+
 .blur-background-context-menu {
     background-color: rgba(0, 0, 0, 0.3);
     backdrop-filter: blur(6px);
     -webkit-backdrop-filter: blur(6px);
 }
 
+.cost-history {
+    display: grid;
+    gap: .6rem;
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr);
+    color: var(--bim-ui_bg-contrast-100);
+    font-size: .85rem;
+}
+
+.cost-history p, .history-meta {
+    opacity: .8;
+    line-height: 1.35;
+}
+
+.history-toolbar, .history-header, .history-actions, .history-meta {
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+}
+
+.history-toolbar bim-button, .history-actions bim-button {
+    flex: none;
+    max-width: fit-content;
+}
+
+.history-toolbar bim-text-input { min-width: 0; }
+.history-actions { gap: .25rem; }
+.history-header, .history-meta { justify-content: space-between; }
+.history-meta { flex-wrap: wrap; row-gap: 0; }
+.history-meta time { margin-left: auto; }
+.history-toggle {
+    display: flex;
+    align-items: center;
+    gap: .45rem;
+    width: 100%;
+    background: transparent;
+    border: 0;
+    color: inherit;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+.history-toggle::before {
+    content: "";
+    border: .3rem solid transparent;
+    border-left-color: currentColor;
+    border-right: 0;
+    transition: transform 250ms ease;
+}
+.history-toggle[aria-expanded="true"]::before { transform: rotate(90deg); }
+.history-list > div {
+    min-height: 0;
+    overflow: clip;
+}
+
+.history-card {
+    position: relative;
+    margin-top: .4rem;
+    padding: .5rem;
+    border: 0px solid var(--bim-ui_bg-contrast-20);
+    border-radius: .45rem;
+    background: rgb(0 0 0 / 18%);
+}
+
+.history-card[data-active] { border-color: #93c5fd; background: #508dda24; }
+.history-restore {
+    width: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: .25rem;
+    margin-top: .25rem;
+    text-align: left;
+    color: inherit;
+    font: inherit;
+    border: none;
+    background: transparent;
+    cursor: pointer;
+}
+
+/* Extend the restore target across the card, keeping the editor and actions independent. */
+.history-restore::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: .45rem;
+}
+.history-restore:hover::before { background: var(--hover); }
+.history-actions, .history-name-input { position: relative; z-index: 1; }
+.history-actions { --bim-button--bgc: rgb(255 255 255 / 7%); }
+.history-actions bim-button[disabled] { opacity: .4; }
+
+.history-header strong {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.history-name-input {
+    flex: 1;
+    min-width: 0;
+    font: inherit;
+    font-weight: bold;
+    color: inherit;
+    border: 0;
+    border-radius: .2rem;
+    background: rgb(0 0 0 / 20%);
+    outline: 1px solid #93c5fd;
+    padding-block: .2rem;
+}
+
+.history-settings {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 30%;
+    align-items: center;
+    gap: .5rem;
+}
+
+.history-settings > :first-child { overflow-wrap: anywhere; white-space: normal; }
+.history-palette { height: .35rem; border-radius: .25rem; }
+
 .cost-analysis-control-group {
     display: flex;
     flex-direction: column;
 }
 
-.cost-analysis-controls {
+.cost-analysis-controls, .history-list {
     --cost-analysis-controls-transition: 250ms cubic-bezier(0.65, 0.05, 0.36, 1);
+    --row-stagger: 100ms;
     display: grid;
     grid-template-rows: 1fr;
     transition: grid-template-rows var(--cost-analysis-controls-transition);
 }
 
-.cost-analysis-controls[inert] {
+.cost-analysis-controls[inert], .history-list[inert] {
     grid-template-rows: 0fr;
-    transition-delay: 100ms;
+    transition-delay: var(--row-stagger);
 }
 
 .cost-analysis-controls > div {
@@ -364,32 +634,90 @@ input[type="range"]::-moz-range-thumb {
     overflow-y: clip;
 }
 
-.cost-analysis-controls > div > :first-child {
+/* Keep sliding rows clipped, but let tooltips extend outside an open group. */
+.cost-analysis-controls:not([inert]) > div:has(bim-button:hover, bim-button[tooltip-visible], bim-text-input[tooltip-visible]),
+.history-list:not([inert]) > div:has(bim-button:hover, bim-button[tooltip-visible]) {
+    overflow: visible;
+}
+.cost-analysis-controls > div > div:has(bim-button:hover, bim-button[tooltip-visible]) {
+    position: relative;
+    z-index: 3;
+}
+
+.cost-analysis-controls:not(.cost-item-filter) > div > :first-child {
     margin-top: 0.75rem;
 }
 
-.cost-analysis-controls > div > div {
+.cost-analysis-controls > div > div, .history-card {
     opacity: 1;
     transition: transform var(--cost-analysis-controls-transition), opacity var(--cost-analysis-controls-transition);
+    transition-delay: calc(var(--row-stagger) * var(--row-index, 0) / var(--row-intervals, 2));
 }
 
 .cost-analysis-controls > div > :nth-child(2) {
-    transition-delay: 50ms;
+    --row-index: 1;
 }
 
 .cost-analysis-controls > div > :nth-child(3) {
-    transition-delay: 100ms;
+    --row-index: 2;
 }
 
-.cost-analysis-controls[inert] > div > div {
+.cost-analysis-controls[inert] > div > div, .history-list[inert] .history-card {
     transform: translateX(-20%);
     opacity: 0;
 }
 
+.normalization-row {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+}
+
+/* Keep the dropdown in place while the other fields give back their width and spacing. */
+.normalization-row > :is(bim-text-input, bim-button) {
+    min-width: 0;
+    margin-inline-start: .5rem;
+    transition:
+        flex-grow var(--cost-analysis-controls-transition),
+        max-width var(--cost-analysis-controls-transition),
+        margin-inline-start var(--cost-analysis-controls-transition),
+        opacity var(--cost-analysis-controls-transition),
+        transform var(--cost-analysis-controls-transition),
+        visibility var(--cost-analysis-controls-transition);
+}
+
+.normalization-row > bim-text-input {
+    flex: 1 1 0;
+    overflow: clip;
+}
+
+.normalization-row > bim-button {
+    flex: none;
+    max-width: 7rem;
+}
+
+.normalization-row > :is(bim-text-input, bim-button)[inert] {
+    flex-grow: 0;
+    margin-inline-start: 0;
+    opacity: 0;
+    transform: translateX(-20%);
+    visibility: hidden;
+    overflow: clip;
+}
+
+.normalization-row > bim-button[inert] {
+    max-width: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
+    .history-toggle::before,
+    .history-list,
+    .history-list[inert],
+    .history-card,
     .cost-analysis-controls,
     .cost-analysis-controls[inert],
-    .cost-analysis-controls > div > div {
+    .cost-analysis-controls > div > div,
+    .normalization-row > :is(bim-text-input, bim-button) {
         transition: none;
     }
 }

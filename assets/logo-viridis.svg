@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="viridis-title">
+  <title id="viridis-title">BIM App Viewer - Viridis</title>
+  <defs>
+    <linearGradient id="viridis-tower" x1="0" y1="0" x2=".28" y2="1">
+      <stop offset="0" stop-color="#5ec962"/>
+      <stop offset="1" stop-color="#21908d"/>
+    </linearGradient>
+    <linearGradient id="viridis-tower-side" x1="0" y1="0" x2=".15" y2="1">
+      <stop offset="0" stop-color="#21908d"/>
+      <stop offset="1" stop-color="#3b528b"/>
+    </linearGradient>
+    <linearGradient id="viridis-left" x1="0" y1="0" x2=".22" y2="1">
+      <stop offset="0" stop-color="#21908d"/>
+      <stop offset="1" stop-color="#3b528b"/>
+    </linearGradient>
+    <linearGradient id="viridis-left-side" x1="0" y1="0" x2=".15" y2="1">
+      <stop offset="0" stop-color="#3b528b"/>
+      <stop offset="1" stop-color="#440154"/>
+    </linearGradient>
+    <linearGradient id="viridis-right-side" x1="0" y1="0" x2=".15" y2="1">
+      <stop offset="0" stop-color="#5ec962"/>
+      <stop offset="1" stop-color="#21908d"/>
+    </linearGradient>
+    <linearGradient id="viridis-right" x1="0" y1="0" x2=".2" y2="1">
+      <stop offset="0" stop-color="#fde725"/>
+      <stop offset="1" stop-color="#5ec962"/>
+    </linearGradient>
+    <linearGradient id="viridis-orbit" gradientUnits="userSpaceOnUse" x1="5" y1="99" x2="120" y2="68">
+      <stop offset="0" stop-color="#3b528b"/>
+      <stop offset="0.08" stop-color="#440154"/>
+      <stop offset="0.28" stop-color="#3b528b"/>
+      <stop offset="0.53" stop-color="#21908d"/>
+      <stop offset="0.78" stop-color="#5ec962"/>
+      <stop offset="1" stop-color="#fde725"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#viridis-tower)" d="M42 19.3 65 6v91.7q-5 1.1-10 1.6V43.5l-13-7.4Z"/>
+  <path fill="url(#viridis-tower-side)" d="M68 6 79 12.4v35.1l-11 6.4Z"/>
+  <path fill="url(#viridis-left)" d="M17 48 36 37v11.5l-19 11ZM17 64 36 53v11.5l-19 11ZM17 80 36 69v11.5l-19 11ZM18.5 95.1 36 85v14.8q-10-.8-17.5-4.7Z"/>
+  <path fill="url(#viridis-left-side)" d="M36 37 52 46.2v11.5l-16-9.2ZM36 53 52 62.2v11.5l-16-9.2ZM36 69 52 78.2v11.5l-16-9.2ZM36 85 52 94.2v5.5q-8 .7-16 .1Z"/>
+  <path fill="url(#viridis-right-side)" d="m68 58 8-4.6v11L68 69Zm0 15.5 8-4.6v11l-8 4.6ZM68 89l8-4.6v10.1l-8 2.5Z"/>
+  <path fill="url(#viridis-right)" d="m79 51.7 3-1.7 20 11.5v11L82 61l-3 1.7Zm0 15.5 3-1.7 20 11.5v2.2l-6.1 5.3L82 76.5l-3 1.7Zm0 15.5 3-1.7 10.7 6.1Q86 91 79 93.5Z"/>
+  <path fill="url(#viridis-orbit)" d="M16 73C-2 89 0 111 25 118 47 125 86 115 108 94 129 74 132 51 96 44 116 53 119 68 101 83 79 102 44 108 23 101 10 96 9 84 16 73Z"/>
+</svg>

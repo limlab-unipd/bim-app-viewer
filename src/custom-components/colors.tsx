@@ -16,9 +16,9 @@ type GroupedData = Record<ColorRangeKey | 'color_nd', string[]>;
 
 /**
  * Input data per model.
- * Outer key is the model name, inner key is element ID, value can be any metadata.
+ * Outer key is the model name, inner key is element ID, null and 'nd' identify missing costs.
  */
-type PerModelInput = Record<string, Record<string, any>>;
+type PerModelInput = Record<string, Record<string, number | null | 'nd'>>;
 type PerModelNumberMap = Record<string, Record<string, number>>;
 type PerModelColorMap = Record<string, Record<string, string>>;
 
@@ -60,11 +60,20 @@ export const colorForValue = (value: number): ColorRangeKey => {
     return "color_08_1"
 }
 
+export const colorScaleLabels: Record<string, string> = {
+    gnylrd: 'Green-Yellow-Red',
+    ylgn: 'Yellow-Green',
+    orrd: 'Orange-Red',
+    blues: 'Blues',
+    viridis: 'Viridis',
+    cividis: 'Cividis',
+}
+
 /**
  * Predefined color scales used for mapping normalized values to colors.
  * Each colorscale contains an array of tuples: [normalized position (0-1), RGBA color string].
  */
-const colorScaleList: { [key: string]: [number, string][] } = {
+export const colorScaleList: { [key: string]: [number, string][] } = {
     gnylrd: [
         [0,'rgba(26, 150, 65, 1)'],
         [1/4,'rgba(166, 217, 106, 1)'],
@@ -224,7 +233,7 @@ export const setHighlighterStyles = (components:OBC.Components, colorscale:strin
  * @param NormalOrCost - Specifies whether the range refers to normalized values (0–1) or to actual cost values before normalization
  * @returns Tuple: [mapping of model keys to color strings, mapping of model keys to normalized values]
  */
-export function normalizeAndMapToColor (map: PerModelNumberMap, colorscale: string = 'gnylrd', rangeMin: number, rangeMax: number, InInterval: string = 'Inside', NormalOrCost: string = 'Percentile'): [PerModelColorMap, PerModelNumberMap] {
+export function normalizeAndMapToColor (map: PerModelNumberMap, colorscale: string = 'gnylrd', rangeMin: number, rangeMax: number, InInterval: string = 'Inside', NormalOrCost: string = 'Relative'): [PerModelColorMap, PerModelNumberMap] {
     let min = Infinity;
     let max = -Infinity;
     for (const values of Object.values(map)) {
@@ -236,7 +245,7 @@ export function normalizeAndMapToColor (map: PerModelNumberMap, colorscale: stri
     const scale = Number.isFinite(max - min) ? 1 : 0.5;
     const scaledMin = min * scale;
     const range = max * scale - scaledMin || 1;
-    const usesNormalizedRange = ['Percentile', 'Normal'].includes(NormalOrCost);
+    const usesNormalizedRange = ['Relative', 'Normal'].includes(NormalOrCost);
     const inside = InInterval === 'Inside';
     const filteredEntries: { model: string; key: string; normalized: number }[] = [];
     let fMin = Infinity;
@@ -336,7 +345,8 @@ export function urbanMapToColor (components:OBC.Components, map:{[key:string]:nu
     for (const [localId, normValue] of Object.entries(map)) {
         // Determina il colore in base al valore normalizzato finale
         const colorRange = colorForValue(normValue);
-        result[colorRange] ? result[colorRange].push(localId) : result[colorRange]=[localId]
+        result[colorRange] ??= []
+        result[colorRange].push(localId)
     }
     setHighlighterStyles(components,colorscale,lod,'urban')
 

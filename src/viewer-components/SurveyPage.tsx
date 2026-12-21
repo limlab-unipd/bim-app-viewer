@@ -64,7 +64,7 @@ export function SurveyPage() {
                 padding: "2rem",
                 overflowY: "auto",
                 fontFamily: "Arial, sans-serif",
-                backgroundColor: "var(--background)",
+                backgroundColor: "var(--page-background)",
                 color: "#333",
             }}
         >

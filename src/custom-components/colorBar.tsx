@@ -1,8 +1,15 @@
 import * as OBC from '@thatopen/components'
 import * as FRAGS from '@thatopen/fragments'
-import * as OBCF from '@thatopen/components-front'
 import * as BUI from '@thatopen/ui'
 import { urbanMapToColor } from './colors'
+
+type ColorBarRow = {
+    param_one?: number | string
+    param_two?: number | string
+    suburb?: string | number
+    section?: string | number
+    identfr?: string | number
+}
 
 /**
  * Computes and applies a color scale to all fragments of a selected model,
@@ -21,25 +28,25 @@ import { urbanMapToColor } from './colors'
  */
 export async function colorBar (
         components:OBC.Components,
-        dataForBars:any,
+        dataForBars: Record<string, ColorBarRow>,
         LOD:number,
         name:string,
         paramChoice:'param_one'|'param_two'='param_two', //default param two for all uvl but you can choose for 2.1 or 3 and on
     ) {
 
     // array di righe (già filtrate)
-    const rows: any = Object.values(dataForBars); // tuo array
+    const rows = Object.values(dataForBars)
 
     // estrai valori "name"
-    const rawValues = rows.map((r:any) => Number(r[paramChoice]));
+    const rawValues = rows.map(r => Number(r[paramChoice]));
 
     // filtra solo i valori finiti
-    const values = rawValues.filter((v:any) => Number.isFinite(v));
+    const values = rawValues.filter(Number.isFinite);
 
     const min = Math.min(...values);
     const max = Math.max(...values);
 
-    const normalized = rawValues.map((v:any) => {
+    const normalized = rawValues.map(v => {
         if (v === Infinity) v = 1;
         if (v === -Infinity) v = 0;
         return (v - min) / (max - min);

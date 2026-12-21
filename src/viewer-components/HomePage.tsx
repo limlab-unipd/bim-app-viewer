@@ -1,36 +1,76 @@
-export function HomePage() {
+/// <reference types="vite/client" />
+import { lazy, Suspense, useEffect, useState, type CSSProperties } from 'react'
+import './HomeScene.css'
+
+const HomeScene = lazy(() => import('./HomeScene').catch(() => ({ default: () => <></> })))
+const title = 'VISUALIZE YOUR AEC DATA'
+const letterDelayMs = 60
+let introSeen = false
+
+function getIntroDelay() {
+    // A positive ?letterDelay=... replays the intro for timing tests.
+    const previewDelay = Number(new URLSearchParams(window.location.search).get('letterDelay'))
+    if (Number.isFinite(previewDelay) && previewDelay > 0) return previewDelay
+    if (introSeen || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return 0
+    return letterDelayMs
+}
+
+function useHomeIntro() {
+    const [letterDelay] = useState(getIntroDelay)
+    const [length, setLength] = useState(letterDelay ? 1 : title.length + 1)
+
+    useEffect(() => {
+        introSeen = true
+        if (length > title.length) return
+
+        // Schedule only the next character, so a slow WebGL frame can't skip letters.
+        let frame = 0
+        const timer = window.setTimeout(() => {
+            frame = requestAnimationFrame(() => setLength(current => current + 1))
+        }, letterDelay)
+        return () => {
+            window.clearTimeout(timer)
+            cancelAnimationFrame(frame)
+        }
+    }, [length, letterDelay])
+
+    return { length, playing: letterDelay > 0 }
+}
+
+function HomeIntro({ length }: { length: number }) {
     return (
-        <div 
-            style={{
-                height: '100vh',
-                padding: "2rem",
-                boxSizing: 'border-box',
-                fontFamily: "Arial, sans-serif",
-                color: "#fff",
-                display: 'flex',
-                flexDirection: 'column',
-                overflow: 'hidden',
-                
-                // backgroundImage: "url('/PNG/home-image-3.png')",
-                // backgroundSize: 'cover',
-                // backgroundPosition: 'center',
-                // backgroundRepeat: 'no-repeat',
-            }}>
-
-            <header style={{ display:'flex', flexDirection:'column', textAlign:"left", flex: 1, marginBottom:"2rem", marginLeft:"2rem"}}>
-                <h1 className="pages-header home-title" style={{ fontWeight: "bold", margin: 0 }}>VISUALIZE</h1>
-                <h1 className="pages-header home-title" style={{ margin: 0 }}>YOUR</h1>
-                <h1 className="pages-header home-title" style={{ margin: 0 }}>AEC</h1>
-                <h1 className="pages-header home-title" style={{ margin: 0 }}>DATA</h1>
-
-                <div style={{ display:'flex', flex:1, alignItems:'end', justifyContent:'left', textAlign:'left', marginBottom:'5rem'}}>
-                    <div style={{ fontSize: "clamp(1rem, 2.5vw, 2.5rem)", color: "rgba(224, 224, 224, 0.75)", margin: 0, maxWidth:"100%"}}>
-                        <p className="home-description">Explore <strong className="home-description">openBIM®</strong> standards and web technologies</p>
-                        <p className="home-description">transforming interconnected AEC <strong className="home-description">data</strong> into</p>
-                        <p className="home-description">interactive and meaningful 3D <strong className="home-description">visualizations</strong></p>
-                    </div>
+        <header>
+            <h1 className="pages-header home-title" aria-label={title}>
+                {title.slice(0, length).split(' ').map((word, index) => (
+                    <span key={index} aria-hidden="true">
+                        {Array.from(word, (letter, position) => (
+                            <span key={position} className="home-letter">{letter}</span>
+                        ))}
+                    </span>
+                ))}
+            </h1>
+            {length > title.length && (
+                <div className="home-description">
+                    <p>Explore <strong>openBIM®</strong> standards and web technologies</p>
+                    <p>transforming interconnected AEC <strong>data</strong> into</p>
+                    <p>interactive and meaningful 3D <strong>visualizations</strong></p>
                 </div>
-            </header>
+            )}
+        </header>
+    )
+}
+
+export function HomePage() {
+    const { length, playing } = useHomeIntro()
+    const progress = Math.min(length / title.length, 1)
+
+    return (
+        <div className={playing ? 'home-page home-intro' : 'home-page'}>
+            <div className="home-scene" aria-hidden="true" style={{ '--intro-progress': progress } as CSSProperties}>
+                <Suspense fallback={null}><HomeScene /></Suspense>
+            </div>
+
+            <HomeIntro length={length} />
         </div>
-    );
+    )
 }

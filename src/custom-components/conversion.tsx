@@ -1,4 +1,4 @@
-import type { Table } from "apache-arrow"
+import type { Table, TypeMap } from "apache-arrow"
 
 /**
  * Converts currency code from IFC values to a user-friendly symbol.
@@ -50,24 +50,16 @@ export function convertUnits (unitMeasure:string): string {
  * @returns The value found in the target column for the matching row, or
  *          undefined if no match is found or if the provided columns do not exist.
  */
-export function getArrowLineValue (arrowFile:Table<any>, columnToGetValue:string, ColumnForFilter:string, valueForFilter:string|number): typeof result {
+export function getArrowLineValue<Schema extends TypeMap>(
+    arrowFile: Table<Schema>, columnToGetValue: string, ColumnForFilter: string, valueForFilter: string | number,
+) {
     const col = arrowFile.getChild(columnToGetValue)
-    const colFilter = arrowFile.getChild(ColumnForFilter)
-    if (!col || !colFilter) return
-    let result: number|string|undefined = undefined
-    if (typeof valueForFilter == "string") {
-        for (let i = 0; i < colFilter.length; i++) {
-            if (colFilter.get(i) === valueForFilter) {
-                result = col.get(i); // otteniamo il valore corrispondente
-                return result
-            }
-        }
-    } else {
-        for (let i = 0; i < colFilter.length; i++) {
-            if (Number(colFilter.get(i)) === valueForFilter) {
-                result = col.get(i); // otteniamo il valore corrispondente
-                return result
-            }
+    const filter = arrowFile.getChild(ColumnForFilter)
+    if (!col || !filter) return
+    for (let i = 0; i < filter.length; i++) {
+        const value = filter.get(i)
+        if ((typeof valueForFilter === 'string' ? value : Number(value)) === valueForFilter) {
+            return col.get(i)
         }
     }
 }
@@ -150,7 +142,9 @@ export function parseFormattedNumber(value: string | number): number {
     return Number(String(value).replace(/\s+/g, ''));
 }
 
-export function normalizeParamOne(data: Record<string, any>): Record<string, any> {
+export function normalizeParamOne<Row extends { param_one: number }>(
+    data: Record<string, Row>,
+): Record<string, Row & { param_one_normalized: number }> {
     const rawValues = Object.values(data).map(d => d.param_one);
     // prendi solo i valori finiti per calcolare min e max
     const finiteValues = rawValues.filter(v => Number.isFinite(v));

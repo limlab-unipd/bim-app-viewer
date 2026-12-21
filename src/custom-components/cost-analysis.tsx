@@ -100,6 +100,7 @@ export async function collectCostAnalysis(
     const costs: CostsByModel = Object.fromEntries([...fragments.list.keys()].map(modelId => [modelId, {}]))
     const { first, second, operatorOne, operatorTwo } = formula
     const normalized = first.kind !== 'None'
+    let missingParameters = false
     for (const [modelId, records] of assignments) {
         if (signal.aborted) break
         const modelReader = reader(modelId)
@@ -120,6 +121,7 @@ export async function collectCostAnalysis(
             const calculated = eligibleRows.map(row => {
                 const raw = amountOf(row)
                 const parameters = lookup?.(row.ItemId)
+                if (parameters?.includes(undefined)) missingParameters = true
                 const normalizedCost = parameters ? normalizeCost(raw, ...parameters, operatorOne, operatorTwo) : null
                 const amount = normalized ? normalizedCost : raw
                 amounts[row.ItemId] = addCost(row.ItemId in amounts ? amounts[row.ItemId] : 0, amount)
@@ -144,5 +146,5 @@ export async function collectCostAnalysis(
                 row => row.Cost, data.rows)
         }
     }
-    return { data, costs }
+    return { data, costs, missingParameters }
 }

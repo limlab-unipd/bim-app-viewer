@@ -1,0 +1,168 @@
+.home-scene {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    overflow: hidden;
+    background: radial-gradient(ellipse at 70% 45%, #203e56 0%, #111f34 43%, var(--page-background) 87%);
+}
+
+.home-scene::before,
+.home-scene canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    mask-image: radial-gradient(ellipse 52% 64% at 71% 46%, black 57%, transparent 100%);
+}
+
+/* Align the still frame with the orthographic camera in HomeScene. */
+.home-scene::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: url('/home-scene.webp') 70.5% 48% / auto min(100vw, 157.7vh) no-repeat;
+}
+
+.home-scene canvas {
+    opacity: 0;
+}
+
+.home-scene.is-ready canvas {
+    opacity: 1;
+}
+
+.home-scene.is-ready::before {
+    opacity: 0;
+}
+
+.home-scene::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, #0d1426 8%, #0d1426bf 31%, transparent 58%),
+                linear-gradient(0deg, var(--page-background) 0%, transparent 35%);
+}
+
+.home-page {
+    min-width: 0;
+    padding: 2rem 2rem 4rem 4rem;
+    display: flex;
+    overflow: hidden;
+}
+
+.home-page header {
+    min-width: 0;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding-bottom: 5rem;
+}
+
+.home-page .home-title {
+    font-size: clamp(1.5rem, min(6.7vw, 11vh), 7rem);
+    font-weight: normal;
+    letter-spacing: min(.8vw, 1rem);
+}
+
+.home-title span,
+.home-description p,
+.home-description strong {
+    font-family: inherit;
+}
+
+.home-title > span {
+    display: block;
+    white-space: nowrap;
+}
+
+.home-title > span:first-child {
+    font-weight: bold;
+}
+
+.home-description {
+    font: clamp(.85rem, 1.28vw, 1.6rem)/1.65 Orbitron, sans-serif;
+    letter-spacing: .1rem;
+    color: #c3d5e5;
+    text-shadow: 0 1px 5px var(--page-background);
+}
+
+.home-description strong {
+    color: #74e6e2;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .home-scene.is-ready canvas,
+    .home-scene.is-ready::before {
+        transition: opacity 450ms ease;
+    }
+
+    .home-intro {
+        --letter-fade: 180ms;
+    }
+
+    .home-intro .home-scene {
+        opacity: var(--intro-progress);
+        transition: opacity var(--letter-fade) linear;
+    }
+
+    @starting-style {
+        .home-intro .home-scene {
+            opacity: 0;
+        }
+    }
+
+    .home-intro .home-letter {
+        animation: page-enter var(--letter-fade) ease-out;
+    }
+
+    .home-intro .home-description {
+        animation: content-enter 400ms ease-out backwards;
+    }
+}
+
+@media (max-height: 640px) and (orientation: landscape) {
+    .home-page {
+        padding: 1rem 2rem;
+    }
+
+    .home-page header {
+        padding-bottom: 0;
+    }
+}
+
+@media (orientation: portrait) {
+    .home-scene::before {
+        background: url('/home-scene-portrait.webp') 55% 55% / 100% auto no-repeat;
+    }
+
+    .home-scene::before,
+    .home-scene canvas {
+        mask-image: radial-gradient(ellipse 75% 48% at 56% 55%, black 55%, transparent);
+    }
+
+    .home-scene::after {
+        background: linear-gradient(0deg, var(--page-background) 5%, transparent 40%, transparent 55%, #0d1426cc);
+    }
+
+    .home-page {
+        padding: 2rem 1rem;
+    }
+
+    .home-page header {
+        padding-bottom: 1rem;
+    }
+
+    .home-description {
+        font-size: clamp(.72rem, 1.8vw, 1rem);
+        letter-spacing: .025rem;
+        text-wrap: balance;
+    }
+
+    .home-description p {
+        display: inline;
+    }
+
+    .home-description p + p::before {
+        content: " ";
+    }
+}

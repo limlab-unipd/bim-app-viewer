@@ -1,4 +1,6 @@
 import * as React from 'react'
+import { useBlocker, type BlockerFunction } from 'react-router-dom'
+import type { ViewerState } from './ViewerStatus'
 import * as OBC from '@thatopen/components'
 import * as BUI from '@thatopen/ui'
 import * as FRAGS from '@thatopen/fragments'
@@ -7,20 +9,23 @@ import * as BUIC from '@thatopen/ui-obc'
 import * as THREE from "three"
 import * as OBCF from '@thatopen/components-front'
 import { getIFCClassNamesFromCodes } from '../custom-components/ifc-code-converter'
-import { convertUnits, formatNumber, formatNumber_Cost } from '../custom-components/conversion'
-import { normalizeAndMapToColor, groupIdsByNormalizedValuePerModel, getColorRangeKeyByColorValue, getNormalizedValueFromColor, getColorByColorRangeAndColorScale, noCostColor, costColorStyles, updateCostPalette } from '../custom-components/colors'
+import { convertUnits, formatNumber_Cost } from '../custom-components/conversion'
+import { normalizeAndMapToColor, groupIdsByNormalizedValuePerModel, getColorRangeKeyByColorValue, getNormalizedValueFromColor, getColorByColorRangeAndColorScale, noCostColor, costColorStyles, updateCostPalette, colorScaleLabels, colorScaleList } from '../custom-components/colors'
 import { collectCostGroups, costElementKey, createCostSubtotal, finiteCost, firstCostLeaf } from '../custom-components/cost-table-totals'
 import Stats from 'stats.js'
 import { addOverlay } from '../custom-components/addOverlay'
 import { createViewerPanelLayout } from './viewer-panel-layout'
 import type { ViewerPanel } from './viewer-panel-layout'
-import { waitForCostResultPaint } from './cost-result-paint'
+import { createTableSearch } from './table-search'
+import { waitForCostResultPaint, type ResultTable } from './cost-result-paint'
 import { attributeValue, createCostReader, currencyOf, mapItemsByLocalId, readElementCostRows, relatedItems } from '../custom-components/viewer-cost-data'
-import type { ElementCostRow } from '../custom-components/viewer-cost-data'
+import type { ElementCostIdentity, ElementCostRow } from '../custom-components/viewer-cost-data'
 import { parseNormalizationNumber } from '../custom-components/cost-normalization'
 import { collectCostAnalysis } from '../custom-components/cost-analysis'
-import type { CostsByModel, NormalizationFormula, NormalizedElementCostRow } from '../custom-components/cost-analysis'
+import type { CostsByModel, NormalizedElementCostRow } from '../custom-components/cost-analysis'
 import type { NormalizationParameter } from '../custom-components/cost-normalization'
+import { CostHistory, costNames, formulaFor, type CostSettings, type HistoryEntry, type Selection } from '../custom-components/cost-history'
+import { createCostHistoryPanel } from './cost-history-panel'
 
 // These constants: 
 // - are fundamental for the whole viewer to identify different IfcCostItem and IfcCostValue instances in the IFC model;
@@ -38,39 +43,56 @@ const IfcFileLabel_PriceAnalysis_Equipment = 'EQUIPMENT' // Category attribute v
 
 type ColorsByModel = Record<string, Record<string, string>>
 
+type CostTableRow = Pick<ElementCostRow, 'Model' | 'ItemId' | 'ElementName' | 'Currency'>
+
 type CostAnalysisView = {
     analysisKey: string
     settingsKey: string
     rangeKey: string
     palette: string
     scope: OBC.ModelIdMap
-    table?: BUI.Table<any>
+    table?: ResultTable
     updatePalette: (colors: ColorsByModel, palette: string) => void
 }
 
-export function MainViewer () {
+// Both tables display element identifiers. CostItemId belongs to the source assignment.
+function elementColumns(row: ElementCostIdentity) {
+    const { Model, ItemId, GlobalId, ElementName, ElementObjectType, ElementIfcClass } = row
+    return { Model, ItemId, GlobalId, ElementName, ElementObjectType, ElementIfcClass }
+}
 
-    // #region GENERAL START
-    //BUI.Manager.init()
+type ViewerProps = { onStatus: (state: ViewerState) => void }
+
+function setupViewer(container: BUI.Viewport, onStatus: ViewerProps['onStatus']) {
     const components = new OBC.Components()
-    const ifcImporter = new FRAGS.IfcImporter
+    const fragments = components.get(OBC.FragmentsManager)
+    const history = new CostHistory()
+    const hasWork = () => history.entries.length > 0 || (fragments.initialized && fragments.list.size > 0)
+    const ifcImporter = new FRAGS.IfcImporter()
     ifcImporter.addAllAttributes()
     ifcImporter.addAllRelations()
-    const importedCategories = getIFCClassNamesFromCodes([...ifcImporter.classes.elements]) //this is only a list of strings of all the imported categories. this is not the FULL list of IFC classes
-    importedCategories.push(
-        'ALL IFC CLASSES'
-    )
+    const importedCategories = getIFCClassNamesFromCodes([...ifcImporter.classes.elements])
+    importedCategories.push('ALL IFC CLASSES')
     importedCategories.sort()
-    // #endregion
-    
+
     const setViewer = async (lifecycle: AbortSignal, devMode = false) => {
+        // A registered world needs a camera even during disposal. Check WebGL first.
+        let renderer: OBCF.PostproductionRenderer
+        try {
+            renderer = new OBCF.PostproductionRenderer(components, container)
+        } catch (error) {
+            if (!(error instanceof Error) || !/webgl/i.test(error.message)) throw error
+            console.error('WebGL initialization failed', error)
+            onStatus('webgl')
+            return
+        }
+
         //SETTING DEV MODE
         const devElementsVisibility = devMode ? '' : 'none' 
         //VIEWER COMPONENTS
         const finder = components.get(OBC.ItemsFinder)
         const highlighter = components.get(OBCF.Highlighter)
         const ifcLoader = components.get(OBC.IfcLoader)
-        const fragments = components.get(OBC.FragmentsManager)
         const hider = components.get(OBC.Hider)
         const clipper = components.get(OBC.Clipper)
         const casters = components.get(OBC.Raycasters)
@@ -79,7 +101,6 @@ export function MainViewer () {
         
         let previousSelection: OBC.ModelIdMap
         let modelRevision = 0
-        let cachedAnalysis: { key: string, result: Awaited<ReturnType<typeof collectCostAnalysis>> } | undefined
         let costAnalysisView: CostAnalysisView | undefined
 
         // #region SET THREE VIEWER
@@ -88,17 +109,13 @@ export function MainViewer () {
         const world = worlds.create<
             OBC.SimpleScene,
             OBC.OrthoPerspectiveCamera,
-            //OBC.SimpleRenderer
             OBCF.PostproductionRenderer
         >()
         //SCENE
         world.scene = new OBC.SimpleScene(components)
         world.scene.setup()
         world.scene.three.background = new THREE.Color('rgb(53, 53, 70)')
-        //RENDERER
-        const container = document.getElementById("main-viewer")! as BUI.Viewport
-        world.renderer = new OBCF.PostproductionRenderer(components, container)
-        //world.renderer = new OBC.SimpleRenderer(components, container)
+        world.renderer = renderer
         //CAMERA
         world.camera = new OBC.OrthoPerspectiveCamera(components)
         await world.camera.controls.setLookAt(30,30,30,0,0,0) // convenient position for the model we will load
@@ -112,11 +129,9 @@ export function MainViewer () {
         components.init()
         casters.get(world)
         clipper.enabled = true
-        container.ondblclick = () => {
-            if (clipper.enabled) {
-                clipper.create(world)
-            }
-        }
+        container.addEventListener('dblclick', () => {
+            if (clipper.enabled) clipper.create(world)
+        }, { signal: lifecycle })
 
         const grids = components.get(OBC.Grids)
         const grid = grids.create(world)
@@ -129,6 +144,7 @@ export function MainViewer () {
         const viewCube = document.createElement("bim-view-cube") as BUIC.ViewCube
         viewCube.camera = world.camera.three
         container.append(viewCube)
+        lifecycle.addEventListener('abort', () => viewCube.remove(), { once: true })
         world.camera.controls.addEventListener("update", () => viewCube.updateOrientation())
         viewCube.topText = "TOP"
         viewCube.bottomText = "BOTTOM"
@@ -205,8 +221,11 @@ export function MainViewer () {
     
         fragments.list.onItemSet.add(({ value: model }) => {
             modelRevision++
-            cachedAnalysis = undefined
-            costAnalysisView = undefined
+            history.invalidate()
+            if (costAnalysisView || loadingLabel.isConnected) {
+                onClearPanel(panelDown)
+                updateCountLabel({ countItems: 0, countCostItems: 0, countResources: 0 })
+            }
             model.useCamera(world.camera.three)
             world.scene.three.add(model.object)
             fragments.core.update(true)
@@ -230,7 +249,7 @@ export function MainViewer () {
         // #endregion
 
         //postproduction parameters
-        const { aoPass, outlinePass, edgesPass } = world.renderer.postproduction
+        const { aoPass } = world.renderer.postproduction
         const aoParameters = {
             radius: 0.25,
             distanceExponent: 1,
@@ -266,54 +285,44 @@ export function MainViewer () {
         world.renderer.postproduction.enabled = false
     
         // #region LOGIC FUNCTIONS
-        //function to load the IFC file
-        const loadIfcFile = async (path: string, fileName: string) => {
-            const name = fileName.split('.ifc')[0] || fileName
-            const file = await fetch(path);
-            const data = await file.arrayBuffer();
-            const buffer = new Uint8Array(data);
-            const startTime = performance.now(); // Start timer
-            //THIS IS THE MOST FUNDAMENTAL THING FOR ADDING CLASSES TO IMPORT.
-            //FRAGMENTS 2.0 DOES NOT IMPORT BY DEFAULT ALL THE IFC CLASSES
-            //These addAllAttributes and addAllRelations methods were added in new versions of fragments to import everything from IFC schema
-            const model = await ifcLoader.load(
-                buffer,
-                true, //coordinate model
-                name,
-                {
-                    instanceCallback(importer) {
-                        importer.addAllAttributes()
-                        importer.addAllRelations()
-                    }
+        const onLoadIfc = (event: Event) => {
+            const button = event.currentTarget as BUI.Button
+            if (button.loading) return
+            const input = document.createElement('input')
+            input.type = 'file'
+            input.accept = '.ifc'
+            input.onchange = async () => {
+                const file = input.files?.[0]
+                if (!file || lifecycle.aborted || button.loading) return
+                const label = button.label
+                button.loading = true
+                button.label = 'Loading IFC...'
+                try {
+                    const buffer = new Uint8Array(await file.arrayBuffer())
+                    if (lifecycle.aborted) return
+                    if (!buffer.length) throw new Error('Empty IFC file')
+                    const name = file.name.replace(/\.ifc$/i, '') || file.name
+                    const start = performance.now()
+                    await ifcLoader.load(buffer, true, name, {
+                        instanceCallback(importer) {
+                            // Include IFC cost entities and their relationships.
+                            importer.addAllAttributes()
+                            importer.addAllRelations()
+                        },
+                    })
+                    if (lifecycle.aborted) return
+                    const seconds = ((performance.now() - start) / 1000).toFixed(2)
+                    addOverlay(BUI.html`<b>${name}</b> loaded in <b>${seconds}</b> seconds.`)
+                } catch (error) {
+                    if (lifecycle.aborted) return
+                    console.error('IFC import failed', error)
+                    addOverlay(BUI.html`Could not load <b>${file.name}</b>. Check that the IFC file is valid and try again.`, 'warning', 7000)
+                } finally {
+                    button.label = label
+                    button.loading = false
                 }
-            )
-            // model.getClippingPlanesEvent = () => {
-            //     return Array.from(world.renderer!.three.clippingPlanes) || [];
-            // };
-            const endTime = performance.now(); // End timer
-            const loadTime = ((endTime - startTime) / 1000).toFixed(2); // seconds
-            console.log(`${name} IFC model loaded in ${loadTime} seconds`);
-            addOverlay(BUI.html`<i><b>${name}</i></b> loaded in <b>${loadTime}</b> seconds.`)
-        }
-        // Function to load an IFC file triggered by the button
-        const onLoadIfc = async ({target}:{target:BUI.Button}) => {
-            //methods to open the file dialog and select an IFC file
-            const input = document.createElement("input");
-            input.type = "file";
-            input.accept = ".ifc";
-            input.onchange = async (event) => {
-                const file = (event.target as HTMLInputElement).files?.[0];
-                if (file) {
-                    const url = URL.createObjectURL(file);
-                    target.loading = true; // Set loading state
-                    target.label = "Loading IFC...";
-                    await loadIfcFile(url,file.name);
-                    target.loading = false; // Set loading state
-                    target.label = ""
-                    URL.revokeObjectURL(url);
-                }
-            };
-            input.click();
+            }
+            input.click()
         }
 
         const pendingModelIds = new Set<string>()
@@ -407,6 +416,7 @@ export function MainViewer () {
         }
         const onResetVisibility = () => {
             costAnalysisView = undefined
+            history.deactivate()
             hider.set(true) //show all items
             fragments.resetHighlight() //reset colors or other overrides
             highlighter.clear()
@@ -485,19 +495,15 @@ export function MainViewer () {
         }
         const getAllItems = async () => {
             const frMap: OBC.ModelIdMap = {}
-            for (const [entry,entryfr] of fragments.list.entries()){
-                const localids = await entryfr.getLocalIds()
-                const singleFrMap: OBC.ModelIdMap = {
-                    [entry] : new Set<number>([...localids])
-                }
-                Object.assign(frMap, singleFrMap)
+            for (const [modelId, model] of fragments.list) {
+                frMap[modelId] = new Set(await model.getLocalIds())
             }
             return frMap
         }
         const getAllCategories = async () => {
             const list: string[][] = []
-            for (const [entry,entryfr] of fragments.list.entries()){
-                const categories = await entryfr.getCategories()
+            for (const model of fragments.list.values()) {
+                const categories = await model.getCategories()
                 list.push(categories)
             }
             return [...new Set(list.flat().sort())]
@@ -505,7 +511,7 @@ export function MainViewer () {
         const onTogglePanel = (event: Event) => {
             panelLayout.toggle((event.currentTarget as BUI.Button).id as ViewerPanel)
         }
-        const onExpandTable = (e: Event, table:BUI.Table<any>) => {
+        const onExpandTable = (e: Event, table: Pick<BUI.Table, 'expanded'>) => {
             const button = e.target as BUI.Button;
             table.expanded = !table.expanded;
             button.tooltipTitle = table.expanded ? "Collapse" : "Expand";
@@ -530,7 +536,7 @@ export function MainViewer () {
         const renderCostCell = (
             value: unknown,
             row: { Currency?: string, ElementName?: string },
-            group: { data: BUI.TableGroupData<any> },
+            group: { data: BUI.TableGroupData<CostTableRow> },
             subtotal: ReturnType<typeof createCostSubtotal>,
             colors?: ColorsByModel,
         ) => {
@@ -538,6 +544,7 @@ export function MainViewer () {
             const total = formatSubtotal(subtotal(group.data))
             if (!colors || !row.ElementName) return total
             const item = firstCostLeaf(group.data)
+            if (!item.Model || item.ItemId === undefined) return total
             const color = colors[item.Model]?.[item.ItemId] ?? noCostColor
             return BUI.html`
                 <div style="display:flex; gap:1rem; align-items:center; min-width:100%">
@@ -546,7 +553,7 @@ export function MainViewer () {
                 </div>
             `
         }
-        const renderCostElement = (value: string, group: { data: BUI.TableGroupData<any> }) => {
+        const renderCostElement = (value: string, group: { data: BUI.TableGroupData<CostTableRow> }) => {
             const { Model, ItemId, ElementName } = firstCostLeaf(group.data)
             if (!Model || typeof ItemId !== 'number') return value
             const selection: OBC.ModelIdMap = { [Model]: new Set([ItemId]) }
@@ -613,12 +620,12 @@ export function MainViewer () {
             }
         }
 
-        const onSortDynamicTable = (table: BUI.Table<any>, field: string, ascending = true, resource = false) => {
+        const onSortDynamicTable = <Row extends BUI.TableRowData & CostTableRow,>(table: BUI.Table<Row>, field: string, ascending = true, resource = false) => {
             function parseValue(value: unknown): number | string {
                 return typeof value === 'number' ? value : String(value ?? '').toLowerCase()
             }
 
-            function getSortSourceValue(row: BUI.TableGroupData<any>) {
+            function getSortSourceValue(row: BUI.TableGroupData<Row>) {
                 const sortField = field === 'Cost' && resource ? 'ResourceCost' : field
                 const subtotal = sortField === 'Cost' ? subtotalCost
                     : sortField === 'ResourceCost' ? subtotalResourceCost
@@ -635,9 +642,9 @@ export function MainViewer () {
             }
 
             const direction = ascending ? 1 : -1
-            const sortValueCache = new WeakMap<BUI.TableGroupData<any>, number | string>()
+            const sortValueCache = new WeakMap<BUI.TableGroupData<Row>, number | string>()
 
-            const getComparableValue = (row: BUI.TableGroupData<any>) => {
+            const getComparableValue = (row: BUI.TableGroupData<Row>) => {
                 const cached = sortValueCache.get(row)
                 if (cached !== undefined) return cached
                 const value = parseValue(getSortSourceValue(row))
@@ -645,7 +652,7 @@ export function MainViewer () {
                 return value
             }
 
-            const compareRows = (a: BUI.TableGroupData<any>, b: BUI.TableGroupData<any>) => {
+            const compareRows = (a: BUI.TableGroupData<Row>, b: BUI.TableGroupData<Row>) => {
                 const valA = getComparableValue(a)
                 const valB = getComparableValue(b)
                 if (typeof valA === 'number' && typeof valB === 'number') {
@@ -654,7 +661,7 @@ export function MainViewer () {
                 return valA.toString().localeCompare(valB.toString()) * direction
             }
 
-            const sortRowsRecursively = (rows: BUI.TableGroupData<any>[]) => {
+            const sortRowsRecursively = (rows: BUI.TableGroupData<Row>[]) => {
                 rows.sort(compareRows)
                 for (const row of rows) {
                     if (!row.children?.length) continue
@@ -666,97 +673,12 @@ export function MainViewer () {
             table.requestUpdate()
         }
 
-        const onLoadTable = (updateFunction:BUI.UpdateFunction<any>) => {
-            updateFunction({ modelIdMap: highlighter.selection.select })
-        }
-        const onSearch = (e: Event, table:BUI.Table<any>) => {
-            const input = e.target as BUI.TextInput;
-            table.queryString = input.value !== "" ? input.value : null
-        }
-        const multipleValuesSearchOriginalData = new WeakMap<BUI.Table<any>, BUI.TableGroupData<any>[]>()
-        const multipleValuesSearchFilteredTables = new WeakSet<BUI.Table<any>>()
-        const onMultipleValuesSearch = (e: Event, table:BUI.Table<any>) => {
-            applyMultipleValuesSearch((e.target as BUI.TextInput).value.trim(), table)
-        }
-        const applyMultipleValuesSearch = (searchString: string, table: BUI.Table<any>) => {
-            const restoreOriginalData = () => {
-                if (!multipleValuesSearchFilteredTables.has(table)) return
-                const originalData = multipleValuesSearchOriginalData.get(table)
-                if (!originalData) return
-                table.queryString = null
-                table.data = originalData
-                multipleValuesSearchFilteredTables.delete(table)
-            }
-
-            if (!multipleValuesSearchFilteredTables.has(table)) {
-                multipleValuesSearchOriginalData.set(table, table.data)
-            }
-
-            if (searchString === "" || !searchString.includes(",")) {
-                restoreOriginalData()
-                table.queryString = searchString !== "" ? searchString : null
-                return
-            }
-
-            const searchConditions = searchString
-                .split("&")
-                .map((conditionString) => {
-                    const trimmedCondition = conditionString.trim()
-                    const columnSeparatorIndex = trimmedCondition.indexOf("?")
-                    const hasColumnFilter = columnSeparatorIndex > 0
-                    const columnName = hasColumnFilter ? trimmedCondition.slice(0, columnSeparatorIndex).trim() : null
-                    const valuesString = hasColumnFilter ? trimmedCondition.slice(columnSeparatorIndex + 1) : trimmedCondition
-                    const values = valuesString
-                        .split(",")
-                        .map((value) => value.trim())
-                        .filter((value) => value !== "")
-                    return { columnName, values }
-                })
-                .filter(({ values }) => values.length > 0)
-
-            if (searchConditions.length === 0 || searchConditions.every(({ values }) => values.length <= 1)) {
-                restoreOriginalData()
-                table.queryString = searchString !== "" ? searchString : null
-                return
-            }
-
-            const rowMatchesSearch = (row: BUI.TableGroupData<any>) => {
-                return searchConditions.every(({ columnName, values }) => {
-                    if (columnName) {
-                        const columnValue = String(row.data[columnName] ?? "")
-                        return values.some((value) => columnValue.includes(value))
-                    }
-                    return Object.values(row.data).some((dataValue) => {
-                        const normalizedValue = String(dataValue ?? "")
-                        return values.some((value) => normalizedValue.includes(value))
-                    })
-                })
-            }
-
-            const filterRows = (rows: BUI.TableGroupData<any>[]): BUI.TableGroupData<any>[] => {
-                const filteredRows: BUI.TableGroupData<any>[] = []
-                for (const row of rows) {
-                    const filteredChildren = row.children ? filterRows(row.children) : []
-                    if (rowMatchesSearch(row) || filteredChildren.length > 0) {
-                        filteredRows.push({
-                            data: row.data,
-                            ...(filteredChildren.length > 0 ? { children: filteredChildren } : {}),
-                        })
-                    }
-                }
-                return filteredRows
-            }
-
-            const originalData = multipleValuesSearchOriginalData.get(table) ?? table.data
-            table.queryString = null
-            table.data = filterRows(originalData)
-            multipleValuesSearchFilteredTables.add(table)
-        }
         let costPanel = new AbortController()
         lifecycle.addEventListener('abort', () => costPanel.abort(), { once: true })
         const onClearPanel = (panel: BUI.Panel, title:string='Void Panel') => {
             if (panel === panelDown) {
                 costAnalysisView = undefined
+                history.deactivate()
                 costPanel.abort()
                 costPanel = new AbortController()
             }
@@ -894,6 +816,7 @@ export function MainViewer () {
             signal: AbortSignal,
         ) => {
             let search = ''
+            const tableSearch = createTableSearch(table)
             const total = BUI.Component.create<BUI.Label>(() => BUI.html`
                 <bim-label style="font-size:var(--bim-ui_size-sm); border-top:1px solid var(--bim-ui_bg-contrast-20); padding-left:0.5rem"></bim-label>
             `)
@@ -916,9 +839,7 @@ export function MainViewer () {
                 const current = highlighter.selection.select ?? {}
                 const selected = isModelIdMapEmpty(current) ? undefined : OBC.ModelIdMapUtils.clone(current)
                 const visible = selected ? rows.filter(({ data }) => selected[data.Model]?.has(data.ItemId)) : rows
-                multipleValuesSearchFilteredTables.delete(table)
-                table.data = visible
-                applyMultipleValuesSearch(search, table)
+                tableSearch.replaceRows(visible, search)
                 updateTotal(visible)
                 updateChart(visible.map(row => row.data))
                 button.loading = true
@@ -938,7 +859,7 @@ export function MainViewer () {
             }
             const onSearch = (event: Event) => {
                 search = (event.target as BUI.TextInput).value.trim()
-                applyMultipleValuesSearch(search, table)
+                tableSearch.apply(search)
             }
             return { total, onFilter, onSearch }
         }
@@ -987,89 +908,127 @@ export function MainViewer () {
         let costRequest = 0
         let selectionRequest = 0
         let selectingAnalysis = 0
-        const onColorByCost = async (event: Event) => {
-            const handlerStart = performance.now()
-            const startTime_tot = event.timeStamp > 0 && event.timeStamp <= handlerStart ? event.timeStamp : handlerStart
-            const selectOnly = (event.currentTarget as BUI.Button).label?.toUpperCase() === 'SELECT'
-            const resource = resourcesDropdown.value[0] ?? IfcFileLabel_TotalCost
-            const availableClasses = importedCategories.filter(category => category !== 'ALL IFC CLASSES')
-            const selectedClasses = categoriesDropdown.value.includes('ALL IFC CLASSES')
-                ? availableClasses : categoriesDropdown.value
-            const exclude = includeExcludeIfcClasses.label === 'Exclude'
-            const category = exclude ? availableClasses.filter(name => !selectedClasses.includes(name))
-                : selectedClasses.length ? selectedClasses : availableClasses
-            const parameterAt = (slot: BUI.Button) => slot.label === 'NP2'
-                ? readNormalizationParameter(normalizationThenByDropdown.value[0] ?? 'None', true)
-                : readNormalizationParameter(normalizationDropdown.value[0] ?? 'None')
-            const first: NormalizationParameter = normalizationParametersCheckbox.checked
-                ? parameterAt(normalizationFormula_ParameterOne)
-                : { kind: 'None' }
-            const second = first.kind === 'None' ? { kind: 'None' } as const : parameterAt(normalizationFormula_ParameterTwo)
-            const normalized = first.kind !== 'None'
-            if ([first, second].some(parameter => parameter.kind === 'Number' && parameter.value === undefined)) {
-                addOverlay(BUI.html`Enter a valid number for the cost normalization formula.`, 'warning')
+        const modelInstances = new WeakMap<FRAGS.FragmentsModel, number>()
+        const saveSelection = async (scope: OBC.ModelIdMap): Promise<Selection> => {
+            const groups: Selection = []
+            for (const [model, ids] of Object.entries(scope)) {
+                if (!ids.size) continue
+                const loaded = fragments.list.get(model)
+                if (!loaded) throw new Error('Model no longer loaded')
+                const localIds = [...ids]
+                const guids = await loaded.getGuidsByLocalIds(localIds).catch(() => undefined)
+                if (guids && guids.length === ids.size && guids.every((id): id is string => Boolean(id))
+                    && new Set(guids).size === ids.size) {
+                    groups.push({ model, guids })
+                } else {
+                    const instance = modelInstances.get(loaded) ?? modelRevision
+                    modelInstances.set(loaded, instance)
+                    groups.push({ model, instance, localIds })
+                }
+            }
+            return groups
+        }
+        const resolveSelection = async (selection: Selection): Promise<OBC.ModelIdMap | undefined> => {
+            const scope: OBC.ModelIdMap = Object.create(null)
+            for (const group of selection) {
+                const { model } = group
+                const loaded = fragments.list.get(model)
+                if (!loaded) return
+                if ('localIds' in group) {
+                    if (modelInstances.get(loaded) !== group.instance) return
+                    scope[model] = new Set(group.localIds)
+                    continue
+                }
+                const { guids } = group
+                const ids = await loaded.getLocalIdsByGuids(guids)
+                if (!ids || ids.length !== guids.length || !ids.every((id): id is number => typeof id === 'number')
+                    || new Set(ids).size !== guids.length) return
+                scope[model] = new Set(ids)
+            }
+            return scope
+        }
+        const onColorByCost = (event: Event) => runAnalysis(
+            (event.currentTarget as BUI.Button).label?.toUpperCase() === 'SELECT', undefined, event.timeStamp,
+        )
+        const runAnalysis = async (selectOnly: boolean, restored?: HistoryEntry, timestamp = performance.now()) => {
+            if (!fragments.list.size) {
+                addOverlay(BUI.html`Load a model before running a cost analysis.`, 'warning')
                 return
             }
-            const formula: NormalizationFormula = {
-                first, second,
-                operatorOne: normalizationFormula_OperatorOne.icon === 'mdi:divide' ? 'Divide' : 'Multiply',
-                operatorTwo: second.kind === 'None' ? undefined
-                    : normalizationFormula_OperatorTwo.icon === 'mdi:divide' ? 'Divide' : 'Multiply',
-            }
             const request = selectOnly ? ++selectionRequest : ++costRequest
-            const issues = new Set<string>()
-            const report = (message: string) => issues.add(message)
-            const readCostData = createCostReader(fragments, report)
-            const colorscale = colorScaleDropdown.value[0] ?? 'gnylrd'
-            const rangeMin = rangeInputMin.value
-            const rangeMax = rangeInputMax.value
-            const rangeIntervalInOut = rangeInterval.label
-            const rangeNormalOrCost = rangeCost.label
-            const limitSelection = limitToSelection.checked
-            const removeNulls = removeNullValues.checked
-            const names = new Set((limitToCostItemName.value ?? '').split(',').map(name => name.trim()).filter(Boolean))
-            const numericCostsForColorScale = (costsByModel: CostsByModel) => Object.fromEntries(
-                Object.entries(costsByModel).map(([model, costs]) =>
-                    [model, Object.fromEntries(Object.entries(costs).filter((entry): entry is [string, number] => entry[1] !== null))],
-                ),
-            )
-
             const revision = modelRevision
-            const settingsKey = JSON.stringify([
-                revision, resource, limitSelection ? [] : [...category].sort(),
-                normalized ? formula : null, Boolean(limitSelection), normalized && Boolean(removeNulls),
-                [...names].sort(),
-            ])
-            const rangeKey = JSON.stringify([rangeMin, rangeMax, rangeIntervalInOut, rangeNormalOrCost])
-            const currentView = costAnalysisView
-            const displayChanged = currentView && (currentView.rangeKey !== rangeKey || currentView.palette !== colorscale)
-            const selected = highlighter.selection.select ?? {}
-            const scope = !limitSelection ? {} : OBC.ModelIdMapUtils.clone(
-                !selectOnly && displayChanged && currentView.settingsKey === settingsKey && isModelIdMapEmpty(selected)
-                    ? currentView.scope : selected,
-            )
-            const analysisKey = JSON.stringify([settingsKey, Object.keys(scope).sort()
-                .map(model => [model, [...scope[model]].sort((a, b) => a - b)])])
-            const cached = cachedAnalysis?.key === analysisKey ? cachedAnalysis.result : undefined
-            const isPresentationUpdate = Boolean(cached && currentView?.analysisKey === analysisKey && displayChanged)
-            const reportColorResult = async (table?: BUI.Table<any>) => {
-                if (selectOnly) return
-                const signal = costPanel.signal
-                const isCurrent = () =>
-                    request === costRequest && revision === modelRevision && !signal.aborted && !lifecycle.aborted
-                await refreshCostScene(isCurrent)
-                const end = await waitForCostResultPaint(panelDown, table, chartPrimary, isCurrent)
-                if (end === undefined) return
-                const seconds = ((end - startTime_tot) / 1000).toFixed(2)
-                const action = isPresentationUpdate ? 'updated' : 'completed'
-                addOverlay(BUI.html`Cost Analysis ${action} in <b>${seconds}</b> seconds.`)
-            }
-            const getColors = (costs: CostsByModel) => normalizeAndMapToColor(
-                numericCostsForColorScale(costs), colorscale, rangeMin, rangeMax, rangeIntervalInOut, rangeNormalOrCost,
-            )
-
+            const handlerStart = performance.now()
+            const startTime = timestamp > 0 && timestamp <= handlerStart ? timestamp : handlerStart
+            if (!selectOnly) historyPanel.setBusy(true)
             try {
-                if (!selectOnly && cached && currentView?.analysisKey === analysisKey
+                const settings = restored?.config ?? readCostSettings()
+                const limitSelection = restored ? Boolean(restored.config.selection) : limitToSelection.checked
+                const savedScope = restored?.calculation?.scope ?? (restored?.config.selection
+                    ? await resolveSelection(restored.config.selection) : undefined)
+                if (revision !== modelRevision || lifecycle.aborted || request !== (selectOnly ? selectionRequest : costRequest)) return
+                if (restored?.config.selection && !savedScope) {
+                    addOverlay(BUI.html`Cannot restore this selection. Load the original models with matching names and IFC GlobalIds.`, 'warning')
+                    return
+                }
+                if (restored) applyCostSettings(settings, limitSelection)
+                const { resource, classes, exclude, removeNulls, palette: colorscale, range } = settings
+                const { min: rangeMin, max: rangeMax, interval: rangeIntervalInOut, mode: rangeNormalOrCost } = range
+                const availableClasses = importedCategories.filter(category => category !== 'ALL IFC CLASSES')
+                const selectedClasses = classes.includes('ALL IFC CLASSES') ? availableClasses : classes
+                const category = exclude ? availableClasses.filter(name => !selectedClasses.includes(name))
+                    : selectedClasses.length ? selectedClasses : availableClasses
+                const formula = formulaFor(settings)
+                const normalized = formula.first.kind !== 'None'
+                if ([formula.first, formula.second].some(parameter => parameter.kind === 'Number' && parameter.value === undefined)) {
+                    addOverlay(BUI.html`Enter a valid number for the cost normalization formula.`, 'warning')
+                    return
+                }
+                const issues = new Set<string>()
+                const report = (message: string) => issues.add(message)
+                const readCostData = createCostReader(fragments, report)
+                const names = new Set(costNames(settings.names))
+                const numericCostsForColorScale = (costsByModel: CostsByModel) => Object.fromEntries(
+                    Object.entries(costsByModel).map(([model, costs]) =>
+                        [model, Object.fromEntries(Object.entries(costs).filter((entry): entry is [string, number] => entry[1] !== null))],
+                    ),
+                )
+
+                const settingsKey = JSON.stringify([
+                    revision, resource, limitSelection ? [] : [...category].sort(),
+                    normalized ? formula : null, Boolean(limitSelection), normalized && Boolean(removeNulls),
+                    [...names].sort(),
+                ])
+                const rangeKey = JSON.stringify([rangeMin, rangeMax, rangeIntervalInOut, rangeNormalOrCost])
+                const currentView = costAnalysisView
+                const displayChanged = currentView && (currentView.rangeKey !== rangeKey || currentView.palette !== colorscale)
+                const selected = highlighter.selection.select ?? {}
+                const scope = savedScope ?? (!limitSelection ? {} : OBC.ModelIdMapUtils.clone(
+                    !selectOnly && currentView && isModelIdMapEmpty(selected)
+                        ? currentView.scope : selected,
+                ))
+                const analysisKey = JSON.stringify([settingsKey, Object.keys(scope).sort()
+                    .map(model => [model, [...scope[model]].sort((a, b) => a - b)])])
+                const cached = history.findResult(analysisKey)
+                const isPresentationUpdate = Boolean(cached && currentView?.analysisKey === analysisKey && displayChanged)
+                const reportColorResult = async (table?: ResultTable) => {
+                    if (selectOnly) return
+                    const signal = costPanel.signal
+                    const isCurrent = () =>
+                        request === costRequest && revision === modelRevision && !signal.aborted && !lifecycle.aborted
+                    await refreshCostScene(isCurrent)
+                    const end = await waitForCostResultPaint(panelDown, table, chartPrimary, isCurrent)
+                    if (end === undefined) return
+                    const seconds = ((end - startTime) / 1000).toFixed(2)
+                    const action = restored && cached ? 'restored' : isPresentationUpdate ? 'updated' : 'completed'
+                    addOverlay(BUI.html`Cost Analysis ${action} in <b>${seconds}</b> seconds.`)
+                    return true
+                }
+                const getColors = (costs: CostsByModel) => normalizeAndMapToColor(
+                    numericCostsForColorScale(costs), colorscale, rangeMin, rangeMax, rangeIntervalInOut, rangeNormalOrCost,
+                )
+
+                const active = history.active
+                if (!selectOnly && !restored && active?.calculation && cached && currentView?.analysisKey === analysisKey
                     && currentView.rangeKey === rangeKey && currentView.palette !== colorscale) {
                     const [colors] = getColors(cached.costs)
                     updateCostPalette(highlighter, colorscale)
@@ -1077,7 +1036,9 @@ export function MainViewer () {
                     currentView.updatePalette(colors, colorscale)
                     panelLayout.show('down')
                     await applyAnalysisHighlights(() => highlighter.updateColors())
-                    await reportColorResult(currentView.table)
+                    if (await reportColorResult(currentView.table)) {
+                        history.record({ ...settings, selection: active.config.selection }, active.calculation)
+                    }
                     return
                 }
 
@@ -1093,8 +1054,8 @@ export function MainViewer () {
                 const signal = selectOnly ? lifecycle : costPanel.signal
                 const canceled = () => signal.aborted || revision !== modelRevision
                     || request !== (selectOnly ? selectionRequest : costRequest)
-                let resultTable: BUI.Table<any> | undefined
-                const setView = (table: BUI.Table<any> | undefined, updatePalette: CostAnalysisView['updatePalette']) => {
+                let resultTable: ResultTable | undefined
+                const setView = (table: ResultTable | undefined, updatePalette: CostAnalysisView['updatePalette']) => {
                     if (canceled()) return
                     resultTable = table
                     costAnalysisView = { analysisKey, settingsKey, rangeKey, palette: colorscale, scope, table, updatePalette }
@@ -1150,7 +1111,9 @@ export function MainViewer () {
                     formula, Boolean(removeNulls), report, signal,
                 )
                 if (canceled()) return
-                if (!selectOnly) cachedAnalysis = { key: analysisKey, result }
+                if (result.missingParameters) {
+                    addOverlay(BUI.html`Some normalization values are missing. Check the property or attribute names and the loaded models.`, 'warning')
+                }
                 if (issues.size) {
                     console.warn('IFC cost data warnings', [...issues])
                     addOverlay(BUI.html`Cost Analysis found incomplete IFC data. See the console for details.`, 'warning')
@@ -1241,10 +1204,14 @@ export function MainViewer () {
                         visibleColumnsResourceDropdown_classicGroups_withNormalization,
                     ]) dropdown.addEventListener('change', onVisibleColumnsResourceChange, { signal })
                     
-                    const resourceTableRows: { data: dynamicResourceTableData }[] = resourceRows.map(({ CostItemId, ...row }) => {
+                    const resourceTableRows: { data: dynamicResourceTableData }[] = resourceRows.map(row => {
                         const color = modelTo_localIdToColor_map[row.Model]?.[row.ItemId]
                         return { data: {
-                            ...row,
+                            ...elementColumns(row),
+                            ResourceName: row.ResourceName,
+                            ResourceDescription: row.ResourceDescription,
+                            Currency: row.Currency,
+                            QuantityUnit: row.QuantityUnit,
                             ResourceCost: row.ResourceCost ?? 'nd',
                             ResourceCostRange: color ? getColorRangeKeyByColorValue(color) ?? color : 'nd',
                             ResourceUnitCost: row.ResourceUnitCost ?? 'nd',
@@ -1361,6 +1328,19 @@ export function MainViewer () {
                     dynamicResourceTable.columns = ['ElementName']
                     dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue', ...resourceNormalizationHiddenColumns]
                     
+                    const setResourceColumns = (groupByResource: boolean) => {
+                        const hidden: (keyof dynamicResourceTableData)[] = groupByResource
+                            ? ['ResourceName', 'ResourceDescription', 'ResourceUnitCost']
+                            : ['ElementIfcClass', 'ElementName']
+                        dynamicResourceTable.hiddenColumns = [
+                            'Currency', 'QuantityUnit', 'Model', 'ItemId', 'GlobalId', 'NormalizedValue',
+                            'ResourceCostRange', ...hidden, ...resourceNormalizationHiddenColumns,
+                        ]
+                        const dropdown = groupByResource
+                            ? (normalizeResourceCost ? visibleColumnsResourceDropdown_ResourceGroup_withNormalization : visibleColumnsResourceDropdown_ResourceGroup)
+                            : (normalizeResourceCost ? visibleColumnsResourceDropdown_classicGroups_withNormalization : visibleColumnsResourceDropdown_classicGroups)
+                        setVisibleColumnsResourceDropdown(dropdown)
+                    }
                     const showResourceChart = (group: ResourceChartGroup) => {
                         activeChart = group
                         const byRange = group === 'Cost range'
@@ -1402,10 +1382,7 @@ export function MainViewer () {
                                         sortbyResourceDropdown.value = []
                                         dynamicResourceTable.groupedBy = ['ElementIfcClass','ElementName']
                                         dynamicResourceTable.columns = ['ElementIfcClass','ElementName']
-                                        normalizeResourceCost ?
-                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
-                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
-                                        normalizeResourceCost ? setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups_withNormalization) : setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups)
+                                        setResourceColumns(false)
                                         dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value
                                     }} id="resource_groupby_ifcclass" label="IFC Class" style="max-width:fit-content"></bim-button>
                                     <bim-button @click=${({target}:{target:BUI.Button}) => {
@@ -1419,10 +1396,7 @@ export function MainViewer () {
                                         sortbyResourceDropdown.value = []
                                         dynamicResourceTable.groupedBy = ['ElementName']
                                         dynamicResourceTable.columns = ['ElementName']
-                                        normalizeResourceCost ?
-                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
-                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
-                                        normalizeResourceCost ? setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups_withNormalization) : setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups)
+                                        setResourceColumns(false)
                                         dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value
                                     }} id="resource_groupby_elementName"  label="Element" style="max-width:fit-content; background-color:var(--background-200)"></bim-button>
                                     <bim-button @click=${({target}:{target:BUI.Button}) => {
@@ -1436,10 +1410,7 @@ export function MainViewer () {
                                         sortbyResourceDropdown.value = []
                                         dynamicResourceTable.groupedBy = ['ElementObjectType','ElementName']
                                         dynamicResourceTable.columns = ['ElementName']
-                                        normalizeResourceCost ?
-                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
-                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
-                                        normalizeResourceCost ? setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups_withNormalization) : setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups)
+                                        setResourceColumns(false)
                                         dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value
                                     }} id="resource_groupby_elementObjectType"  label="ElementObjectType" style="max-width:fit-content"></bim-button>
                                     <bim-button @click=${({target}:{target:BUI.Button}) => {
@@ -1453,10 +1424,7 @@ export function MainViewer () {
                                         currentSortbyTotalCostDropdown.value = []
                                         dynamicResourceTable.groupedBy = ['ResourceCostRange','ElementName']
                                         dynamicResourceTable.columns = ['ElementName']
-                                        normalizeResourceCost ?
-                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange'] :
-                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ElementIfcClass','ElementName','NormalizedValue','ResourceCostRange','NormalizedCost']
-                                        normalizeResourceCost ? setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups_withNormalization) : setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_classicGroups)
+                                        setResourceColumns(false)
                                         dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value
                                     }} id="resource_groupby_costrange"  label="Cost Range" style="max-width:fit-content"></bim-button>
                                     <bim-button @click=${({target}:{target:BUI.Button}) => {
@@ -1470,10 +1438,7 @@ export function MainViewer () {
                                         sortbyResourceDropdown.value = []
                                         dynamicResourceTable.groupedBy = ['ResourceName']
                                         dynamicResourceTable.columns = ['ResourceName']
-                                        normalizeResourceCost ?
-                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ResourceName','NormalizedValue','ResourceDescription','ResourceUnitCost','ResourceCostRange'] :
-                                            dynamicResourceTable.hiddenColumns = ['Currency','QuantityUnit','Model','ItemId','GlobalId','ResourceName','NormalizedValue','ResourceDescription','ResourceUnitCost','ResourceCostRange','NormalizedCost']
-                                        normalizeResourceCost ? setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_ResourceGroup_withNormalization) : setVisibleColumnsResourceDropdown(visibleColumnsResourceDropdown_ResourceGroup)
+                                        setResourceColumns(true)
                                         dynamicResourceTable.visibleColumns = currentVisibleColumnsResourceDropdown.value.length > 0 ? currentVisibleColumnsResourceDropdown.value : normalizeResourceCost ? ['ResourceName', 'ElementIfcClass', 'ResourceCost', 'ElementQuantity', 'NormalizedCost'] : ['ResourceName', 'ElementIfcClass', 'ResourceCost', 'ElementQuantity']
                                     }} id="resource_groupby_resource"  label="Resource" style="max-width:fit-content"></bim-button>
                                     <bim-label>Sort by:</bim-label>
@@ -1502,7 +1467,7 @@ export function MainViewer () {
                                         tooltip-text="Filter by the selected elements, then clear the selection. Click with no selection to reset the filter.">
                                     </bim-button>
                                     <bim-text-input placeholder="Search... (e.g.: value1,value2 || ColumnName1?value1,value2&ColumnName2?value3,value4)" @input=${selectionFilter.onSearch} debounce="300"></bim-text-input>
-                                    <bim-button @click=${() => {onClearPanel(panelDown),onClearPanel(panelRight)}} tooltip-title='Clear Panel' icon='carbon:clean' style="max-width:fit-content; z-index:100"></bim-button>
+                                    <bim-button @click=${() => {onClearPanel(panelDown); onClearPanel(panelRight)}} tooltip-title='Clear Panel' icon='carbon:clean' style="max-width:fit-content; z-index:100"></bim-button>
                                 </div>
                             </div>`
                     })
@@ -1554,7 +1519,14 @@ export function MainViewer () {
                     setView(view.table, view.updatePalette)
                 }
 
-                await reportColorResult(resultTable)
+                let selection = restored?.config.selection
+                if (limitSelection && !selection) {
+                    selection = active?.calculation?.key === analysisKey ? active.config.selection : await saveSelection(scope)
+                    if (canceled()) return
+                }
+                if (await reportColorResult(resultTable)) {
+                    history.record({ ...settings, selection }, { key: analysisKey, result, scope, count: countItems }, restored)
+                }
             } catch (error) {
                 if (lifecycle.aborted || revision !== modelRevision
                     || request !== (selectOnly ? selectionRequest : costRequest)) return
@@ -1564,6 +1536,8 @@ export function MainViewer () {
                 }
                 console.error('Cost analysis failed', error)
                 addOverlay(BUI.html`Cost Analysis failed. See the console for details.`, 'warning')
+            } finally {
+                if (!selectOnly && request === costRequest && !lifecycle.aborted) historyPanel.setBusy(false)
             }
         }
         // #endregion
@@ -1595,7 +1569,6 @@ export function MainViewer () {
             </bim-panel>
             `;
         })
-        let previousIsolatedMaterialsForPostproduction = world.renderer!.postproduction.basePass.isolatedMaterials
         const panelWorldSettings = BUI.Component.create<BUI.Panel>(() => {
             return BUI.html`
                 <bim-panel
@@ -1676,14 +1649,18 @@ export function MainViewer () {
                         <bim-number-input 
                             id='transparency-opacity' slider step="0.01" label="Opacity" value="0.5" min="0" max="1"
                             @change="${async ({ target }: { target: BUI.NumberInput }) => {
-                                (highlighter.styles.get('transparent') as any).opacity = target.value
+                                const style = highlighter.styles.get('transparent')
+                                if (!style) return
+                                style.opacity = target.value
                                 await highlighter.updateColors()
                             }}">
                         </bim-number-input>
                         <bim-color-input
                             id="transparency-color" label="Color" color="#7b7b7b" 
                             @input="${async ({ target }: { target: BUI.ColorInput }) => {
-                                (highlighter.styles.get('transparent') as any).color = new THREE.Color(target.color)
+                                const style = highlighter.styles.get('transparent')
+                                if (!style) return
+                                style.color = new THREE.Color(target.color)
                                 await highlighter.updateColors()
                             }}">
                         </bim-color-input>
@@ -1760,6 +1737,25 @@ export function MainViewer () {
                         }}">
                         </bim-number-input>
                     </bim-panel-section>
+                    <bim-panel-section label="Panels Visibility">
+                        <bim-number-input id="panels-blur" slider label="Blur" suffix="px"
+                            value="10" min="0" max="30" step="1" sensitivity="0.25"
+                            @change=${({ target }: { target: BUI.NumberInput }) => {
+                                container.style.setProperty('--panel-blur', target.value + 'px')
+                            }}>
+                        </bim-number-input>
+                        <bim-number-input id="panels-transparency" slider label="Transparency" suffix="%"
+                            value="60" min="0" max="100" step="1" sensitivity="0.5"
+                            @change=${({ target }: { target: BUI.NumberInput }) => {
+                                container.style.setProperty('--panel-opacity', (100 - target.value) + '%')
+                            }}>
+                        </bim-number-input>
+                        <bim-color-input id="panels-background" label="Background Color" color="#000000"
+                            @input=${({ target }: { target: BUI.ColorInput }) => {
+                                container.style.setProperty('--panel-background', target.color)
+                            }}>
+                        </bim-color-input>
+                    </bim-panel-section>
                 </bim-panel>
             `
         })
@@ -1768,7 +1764,7 @@ export function MainViewer () {
         // #region ADVANCED COMPONENTS
         fragments.list.onItemDeleted.add(() => {
             modelRevision++
-            cachedAnalysis = undefined
+            history.invalidate()
             onClearPanel(panelDown) //clear down panel
             onClearPanel(panelRight)
             updateCountLabel({countItems:0, countCostItems:0, countResources:0})
@@ -1811,7 +1807,7 @@ export function MainViewer () {
                 actions: { download: false },
             });
             return BUI.html`
-                <bim-panel-section label="Loaded Models" icon="material-symbols:upload-rounded">
+                <bim-panel-section collapsed label="Loaded Models" icon="material-symbols:upload-rounded">
                     ${modelsList}
                 </bim-panel-section>
             `
@@ -1822,9 +1818,10 @@ export function MainViewer () {
                 models: []
             });
             spatialTree.preserveStructureOnFilter = true
+            const spatialSearch = createTableSearch(spatialTree)
             return BUI.html`
-                <bim-panel-section label='Spatial Structure' icon="ri:node-tree">
-                    <bim-text-input @input=${(e:Event)=>{onMultipleValuesSearch(e,spatialTree)}} placeholder="Search... (e.g.: value1,value2 || ColumnName1?value1,value2&ColumnName2?value3,value4)" debounce="300"></bim-text-input>
+                <bim-panel-section collapsed label='Spatial Structure' icon="ri:node-tree">
+                    <bim-text-input @input=${spatialSearch.onInput} placeholder="Search... (e.g.: value1,value2 || ColumnName1?value1,value2&ColumnName2?value3,value4)" debounce="300"></bim-text-input>
                     ${spatialTree}
                 </bim-panel-section>
             `
@@ -1854,6 +1851,7 @@ export function MainViewer () {
         }
         //tables
         const dynamicPropertiesTable = document.createElement("bim-table") as BUI.Table<dynamicPropertiesTableData>
+        const propertiesSearch = createTableSearch(dynamicPropertiesTable)
         dynamicPropertiesTable.id = 'dynamicPropertiesTable'
         dynamicPropertiesTable.data = [{
                 data: {
@@ -2303,14 +2301,14 @@ export function MainViewer () {
             let btn_Materials: BUI.Button
             let btn_Relations: BUI.Button
             return BUI.html`
-                <bim-panel-section id='bim-panel-section-properties' label='Properties' icon="hugeicons:property-new">
+                <bim-panel-section collapsed id='bim-panel-section-properties' label='Properties' icon="hugeicons:property-new">
                     ${selectedItemsCount}
                     <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
-                        <bim-button @click=${(e:Event) => {onLoadAttributesTable(),onSetGroupingBtnColor(e.target as BUI.Button)}} ${BUI.ref((el) => {btn_Attributes = el as BUI.Button})} id="groupingPropsBtn-Attributes" label="Attributes" icon="material-symbols:user-attributes-rounded" style="flex:1"></bim-button>
-                        <bim-button @click=${(e:Event) => {onLoadPropertiesTable(),onSetGroupingBtnColor(e.target as BUI.Button)}} ${BUI.ref((el) => {btn_Properties = el as BUI.Button})} id="groupingPropsBtn-Properties" label="Properties" icon="ic:round-list" style="flex:1"></bim-button>
-                        <bim-button @click=${(e:Event) => {onLoadQuantitiesTable(),onSetGroupingBtnColor(e.target as BUI.Button)}} ${BUI.ref((el) => {btn_Quantities = el as BUI.Button})} id="groupingPropsBtn-Quantities" label="Quantities" icon="tabler:ruler-measure" style="flex:1"></bim-button>
-                        <bim-button @click=${(e:Event) => {onLoadMaterialsTable(),onSetGroupingBtnColor(e.target as BUI.Button)}} ${BUI.ref((el) => {btn_Materials = el as BUI.Button})} id="groupingPropsBtn-Materials" label="Materials" icon="game-icons:materials-science" style="flex:1"></bim-button>
-                        <bim-button @click=${(e:Event) => {onLoadRelationsTable(),onSetGroupingBtnColor(e.target as BUI.Button)}} ${BUI.ref((el) => {btn_Relations = el as BUI.Button})} id="groupingPropsBtn-Relations" label="Relations" icon="flowbite:link-outline" style="flex:1"></bim-button>
+                        <bim-button @click=${(e:Event) => {onLoadAttributesTable(); onSetGroupingBtnColor(e.target as BUI.Button)}} ${BUI.ref((el) => {btn_Attributes = el as BUI.Button})} id="groupingPropsBtn-Attributes" label="Attributes" icon="material-symbols:user-attributes-rounded" style="flex:1"></bim-button>
+                        <bim-button @click=${(e:Event) => {onLoadPropertiesTable(); onSetGroupingBtnColor(e.target as BUI.Button)}} ${BUI.ref((el) => {btn_Properties = el as BUI.Button})} id="groupingPropsBtn-Properties" label="Properties" icon="ic:round-list" style="flex:1"></bim-button>
+                        <bim-button @click=${(e:Event) => {onLoadQuantitiesTable(); onSetGroupingBtnColor(e.target as BUI.Button)}} ${BUI.ref((el) => {btn_Quantities = el as BUI.Button})} id="groupingPropsBtn-Quantities" label="Quantities" icon="tabler:ruler-measure" style="flex:1"></bim-button>
+                        <bim-button @click=${(e:Event) => {onLoadMaterialsTable(); onSetGroupingBtnColor(e.target as BUI.Button)}} ${BUI.ref((el) => {btn_Materials = el as BUI.Button})} id="groupingPropsBtn-Materials" label="Materials" icon="game-icons:materials-science" style="flex:1"></bim-button>
+                        <bim-button @click=${(e:Event) => {onLoadRelationsTable(); onSetGroupingBtnColor(e.target as BUI.Button)}} ${BUI.ref((el) => {btn_Relations = el as BUI.Button})} id="groupingPropsBtn-Relations" label="Relations" icon="flowbite:link-outline" style="flex:1"></bim-button>
                     </div>
                     <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
                         <bim-button @click=${(e:Event) => onExpandTable(e,dynamicPropertiesTable)} tooltip-title=${dynamicPropertiesTable.expanded ? "Collapse" : "Expand"} icon=${dynamicPropertiesTable.expanded ? "si:expand-less-fill" : "si:expand-more-fill"} style="max-width:fit-content"></bim-button>
@@ -2322,7 +2320,7 @@ export function MainViewer () {
                                 await navigator.clipboard.writeText(guid.join(','))
                             }
                         }} icon='uil:copy' tooltip-text="Copy IfcGlobalIds of selected elements to clipboard" style="max-width:fit-content; z-index:100"></bim-button>
-                        <bim-text-input @input=${(e:Event)=>{onMultipleValuesSearch(e,dynamicPropertiesTable)}} placeholder="Search... (e.g.: value1,value2 || ColumnName1?value1,value2&ColumnName2?value3,value4)" debounce="300"></bim-text-input>
+                        <bim-text-input @input=${propertiesSearch.onInput} placeholder="Search... (e.g.: value1,value2 || ColumnName1?value1,value2&ColumnName2?value3,value4)" debounce="300"></bim-text-input>
                     </div>\
                     <bim-label ${BUI.ref((el) => {loadingLabelProps = el as BUI.Label})} style="display:none; padding:20px">Loading...</bim-label>
                     ${dynamicPropertiesTable}
@@ -2375,7 +2373,7 @@ export function MainViewer () {
             }
             return BUI.html`
             <bim-panel-section
-                label="Advanced Elements Selection",
+                collapsed label="Advanced Elements Selection"
                 icon="material-symbols:highlight-mouse-cursor-rounded">
                 <bim-label style="color:var(--bim-ui_bg-contrast-60)">Separate values with a comma ( , ) to select multiple elements at once</bim-label>
                 <bim-label>Select by:</bim-label>
@@ -2411,12 +2409,12 @@ export function MainViewer () {
         const colorScaleDropdown = BUI.Component.create<BUI.Dropdown>(
             () => BUI.html`
             <bim-dropdown name="colorScale" label='Color Scale' icon='ic:outline-color-lens' style="min-width:100px">
-                <bim-option label='Green-Yellow-Red' value='gnylrd' style="color:black; padding:0 10px 0 10px; margin:0.25rem; background:linear-gradient(to right, rgba(26, 150, 65, 1),rgba(166, 217, 106, 1),rgba(255, 255, 0, 1),rgba(253, 174, 97, 1),rgba(215, 25, 28, 1))"></bim-option>
-                <bim-option label='Yellow-Green' value='ylgn' style="padding:0 10px; margin:0.25rem; background:linear-gradient(to right, rgba(255, 255, 204, 1), rgba(194, 230, 153, 1), rgba(120, 198, 121, 1), rgba(49, 163, 84, 1), rgba(0, 104, 55, 1))"></bim-option>
-                <bim-option label='Orange-Red' value='orrd' style="padding:0 10px; margin:0.25rem; background:linear-gradient(to right, rgba(254, 240, 217, 1), rgba(253, 212, 158, 1), rgba(253, 187, 132, 1), rgba(253, 141, 60, 1), rgba(217, 72, 1, 1))"></bim-option>
-                <bim-option label='Blues' value='blues' style="padding:0 10px; margin:0.25rem; background:linear-gradient(to right, rgba(239, 243, 255, 1), rgba(189, 215, 231, 1), rgba(107, 174, 214, 1), rgba(33, 113, 181, 1), rgba(8, 69, 148, 1))"></bim-option>
-                <bim-option label='Viridis' value='viridis' style="padding:0 10px 0 10px; margin:0.25rem; background:linear-gradient(to right, rgba(68, 1, 84, 1),rgba(59, 82, 139, 1),rgba(33, 144, 141, 1),rgba(94, 201, 98, 1),rgba(253, 231, 37, 1))"></bim-option>
-                <bim-option label='Cividis' value='cividis' style="padding:0 10px; margin:0.25rem; background:linear-gradient(to right, rgba(0, 32, 76, 1), rgba(55, 64, 129, 1), rgba(94, 109, 171, 1), rgba(145, 158, 203, 1), rgba(253, 231, 37, 1))"></bim-option>
+                ${Object.entries(colorScaleLabels).map(([key, label]) => {
+                    const gradient = colorScaleList[key].map(([, color]) => color).join(',')
+                    return BUI.html`<bim-option label=${label} value=${key}
+                        style="padding:0 10px; margin:0.25rem; color:${key === 'gnylrd' ? 'black' : 'inherit'}; background:linear-gradient(to right, ${gradient})">
+                    </bim-option>`
+                })}
             </bim-dropdown>`,
         )
         //sort by resources dropdown menu
@@ -2579,7 +2577,7 @@ export function MainViewer () {
         interface categoriesUI {
             listCategories: string[]
         }
-        const [categoriesDropdown, updateCategoriesDropdown] = BUI.Component.create<BUI.Dropdown, categoriesUI>((state: categoriesUI) => {
+        const [categoriesDropdown, updateCategoriesDropdown, categoriesState] = BUI.Component.create<BUI.Dropdown, categoriesUI>((state: categoriesUI) => {
             const { listCategories } = state
             return BUI.html`<bim-dropdown name="categories" multiple style="max-width:fit-content">
                 ${listCategories.map((x) => {
@@ -2594,41 +2592,63 @@ export function MainViewer () {
             { listCategories: importedCategories}
         )
         categoriesDropdown.searchBox = true
+        let allClassesChecked = false
+        categoriesDropdown.addEventListener('change', () => {
+            const selected = categoriesDropdown.value
+            const wasAll = allClassesChecked
+            allClassesChecked = selected.length === categoriesState.getCurrentState().listCategories.length
+            if (!wasAll || allClassesChecked || !categoriesDropdown.visible || !selected.includes('ALL IFC CLASSES')) return
+            // After deselecting a single class, the ALL shortcut must no longer override the remaining checks.
+            queueMicrotask(() => {
+                categoriesDropdown.value = selected.filter(name => name !== 'ALL IFC CLASSES')
+            })
+        })
+        // BUI moves this same menu into its dialog on each open. Keep the built-in search intact.
+        void categoriesDropdown.updateComplete.then(() => {
+            const search = categoriesDropdown.shadowRoot?.querySelector<BUI.TextInput>('bim-context-menu bim-text-input')
+            if (!search || lifecycle.aborted) return
+            const selectionButton = (select: boolean) => {
+                const title = select ? 'Select all IFC classes' : 'Deselect all IFC classes'
+                const apply = () => {
+                    categoriesDropdown.value = select ? categoriesState.getCurrentState().listCategories : []
+                    search.focus()
+                }
+                return BUI.html`
+                    <bim-button icon=${select ? 'cost:select' : 'cost:deselect'} tooltip-title=${title}
+                        aria-label=${title} role="button" tabindex="0" style="flex:none"
+                        @click=${apply}
+                        @keydown=${(event: KeyboardEvent) => {
+                            if (event.key !== 'Enter' && event.key !== ' ') return
+                            event.preventDefault()
+                            apply()
+                        }}></bim-button>`
+            }
+            const row = BUI.Component.create<HTMLDivElement>(() => BUI.html`
+                <div style="display:flex; align-items:center; gap:0.5rem; margin-bottom:0.25rem">
+                    ${selectionButton(true)}
+                    ${selectionButton(false)}
+                </div>`)
+            search.before(row)
+            row.prepend(search)
+        })
         //normalization dropdown menu
         const normalizationPSetName = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='Pset Name' style="min-width: 5rem"></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='Pset Name'></bim-text-input>`})
         const normalizationPropertyName = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='Property Name' style="min-width: 5rem"></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='Property Name'></bim-text-input>`})
         const normalizationAttributeName = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='Attribute Name' style="min-width: 5rem"></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='Attribute Name'></bim-text-input>`})
         const normalizationNumber = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='e.g.: 123.456' style="min-width: 5rem"></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='e.g.: 123.456'></bim-text-input>`})
         const normalizationPropertyChoiceButton = BUI.Component.create<BUI.Button>(() => {
             return BUI.html`
-                <bim-button 
-                    label = 'Instance'
-                    @click=${(e:Event) => {
-                        const btn = e.target as BUI.Button;
-                        btn.label = btn.label=='Instance'?'Type':btn.label=='Type'?'Quantity':'Instance';
-                        if (btn.label=='Quantity'){
-                            normalizationPSetName.style.display = 'none'
-                            normalizationPropertyName.placeholder = 'Quantity Name'
-                        } else {
-                            normalizationPSetName.style.display = ''
-                            normalizationPropertyName.placeholder = 'Property Name'
-                        }
-                    }}
-                    tooltip-text='Click to choose a between Instance Property, Type Property, or Quantity for normalization'
-                    style='max-width:fit-content; min-width:fit-content'
+                <bim-button
+                    label='Instance'
+                    tooltip-text='Choose an instance property, type property or quantity for NP1.'
                 >
                 </bim-button>
             `
         })
-        normalizationPSetName.style.display = 'none'
-        normalizationPropertyName.style.display = 'none'
-        normalizationAttributeName.style.display = 'none'
-        normalizationNumber.style.display = 'none'
-        normalizationPropertyChoiceButton.style.display = 'none'
 
         const normalizationDropdown = BUI.Component.create<BUI.Dropdown>(
             () => BUI.html`
@@ -2640,42 +2660,24 @@ export function MainViewer () {
                 <bim-option label='Property' icon='ic:round-list' style="padding:0 10px 0 10px"></bim-option>
             </bim-dropdown>`,
         )
-        normalizationDropdown.style.display = ''
         //normalization "thenBy" dropdown menu
         const normalizationThenByPSetName = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='Pset Name' style="min-width: 5rem"></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='Pset Name'></bim-text-input>`})
         const normalizationThenByPropertyName = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='Property Name' style="min-width: 5rem"></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='Property Name'></bim-text-input>`})
         const normalizationThenByAttributeName = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='Attribute Name' style="min-width: 5rem"></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='Attribute Name'></bim-text-input>`})
         const normalizationThenByNumber = BUI.Component.create<BUI.TextInput>(() => {
-            return BUI.html`<bim-text-input placeholder='e.g.: 123.456' style="min-width: 5rem"></bim-text-input>`})
+            return BUI.html`<bim-text-input placeholder='e.g.: 123.456'></bim-text-input>`})
         const normalizationThenByPropertyChoiceButton = BUI.Component.create<BUI.Button>(() => {
             return BUI.html`
-                <bim-button 
-                    label = 'Instance'
-                    @click=${(e:Event) => {
-                        const btn = e.target as BUI.Button;
-                        btn.label = btn.label=='Instance'?'Type':btn.label=='Type'?'Quantity':'Instance';
-                        if (btn.label=='Quantity'){
-                            normalizationThenByPSetName.style.display = 'none'
-                            normalizationThenByPropertyName.placeholder = 'Quantity Name'
-                        } else {
-                            normalizationThenByPSetName.style.display = ''
-                            normalizationThenByPropertyName.placeholder = 'Property Name'
-                        }
-                    }}
-                    tooltip-text='Click to choose a between Instance Property, Type Property, or Quantity for the second normalization'
-                    style='max-width:fit-content; min-width:fit-content'
+                <bim-button
+                    label='Instance'
+                    tooltip-text='Choose an instance property, type property or quantity for NP2.'
                 >
                 </bim-button>
             `
         })
-        normalizationThenByPSetName.style.display = 'none'
-        normalizationThenByPropertyName.style.display = 'none'
-        normalizationThenByAttributeName.style.display = 'none'
-        normalizationThenByNumber.style.display = 'none'
-        normalizationThenByPropertyChoiceButton.style.display = 'none'
         const normalizationThenByDropdown = BUI.Component.create<BUI.Dropdown>(
             () => BUI.html`
             <bim-dropdown name="normalizationThenByOptions" label='Parameter two (NP2)' icon='ph:number-circle-two' style="min-width:fit-content; margin-left:1rem">
@@ -2686,7 +2688,6 @@ export function MainViewer () {
                 <bim-option label='Property' icon='ic:round-list' style="padding:0 10px 0 10px"></bim-option>
             </bim-dropdown>`,
         )
-        normalizationThenByDropdown.style.display = ''
 
         const normalizationFormulaLabel = BUI.Component.create<BUI.Label>(() => {
             return BUI.html`<bim-label icon='fluent:math-formula-16-filled' style="min-width:fit-content; margin-left:1rem">Formula:</bim-label>`
@@ -2750,7 +2751,7 @@ export function MainViewer () {
             return BUI.html`
                 <div class="cost-analysis-controls" inert>
                     <div>
-                        <div style="display:flex; gap: 0.5rem; align-items:center">
+                        <div class="normalization-row">
                             ${normalizationDropdown}
                             ${normalizationPropertyChoiceButton}
                             ${normalizationPSetName}
@@ -2758,7 +2759,7 @@ export function MainViewer () {
                             ${normalizationAttributeName}
                             ${normalizationNumber}
                         </div>
-                        <div style="display:flex; gap: 0.5rem; align-items:center">
+                        <div class="normalization-row">
                             ${normalizationThenByDropdown}
                             ${normalizationThenByPropertyChoiceButton}
                             ${normalizationThenByPSetName}
@@ -2793,85 +2794,45 @@ export function MainViewer () {
             }
         )
 
-        resourcesDropdown.addEventListener('change', (event) => {
-            if (!event.target) return
-            if ((event.target as any).value[0] == IfcFileLabel_TotalCost){
-                normalizationDropdown.style.display = ''
-                limitToCostItemName.style.display = ''
-                normalizationFormulaCostLabel.label = (event.target as any).value[0]
-            } else {
-                normalizationDropdown.style.display = ''
-                limitToCostItemName.style.display = 'none'
-                limitToCostItemName.value = ''
-                normalizationFormulaCostLabel.label = (event.target as any).value[0] + ' COST'
+        const bindNormalizationInputs = (
+            dropdown: BUI.Dropdown, set: BUI.TextInput, property: BUI.TextInput, choice: BUI.Button,
+            attribute: BUI.TextInput, number: BUI.TextInput,
+        ) => {
+            const syncFields = () => {
+                const kind = dropdown.value[0]
+                const quantity = choice.label === 'Quantity'
+                property.placeholder = quantity ? 'Quantity Name' : 'Property Name'
+                choice.inert = property.inert = kind !== 'Property'
+                set.inert = kind !== 'Property' || quantity
+                attribute.inert = kind !== 'Attribute'
+                number.inert = kind !== 'Number'
             }
-        })
-        normalizationDropdown.addEventListener('change', (event) => {
-            if (!event.target) return
-            if ((event.target as any).value[0] == 'Property'){
-                normalizationPSetName.style.display = ''
-                normalizationPropertyName.style.display = ''
-                normalizationPropertyChoiceButton.style.display = ''
-                normalizationAttributeName.style.display = 'none'
-                normalizationNumber.style.display = 'none'
-            } else if ((event.target as any).value[0] == 'Attribute'){
-                normalizationPSetName.style.display = 'none'
-                normalizationPropertyName.style.display = 'none'
-                normalizationPropertyChoiceButton.style.display = 'none'
-                normalizationAttributeName.style.display = ''
-                normalizationNumber.style.display = 'none'
-            } else if ((event.target as any).value[0] == 'Number'){
-                normalizationPSetName.style.display = 'none'
-                normalizationPropertyName.style.display = 'none'
-                normalizationPropertyChoiceButton.style.display = 'none'
-                normalizationAttributeName.style.display = 'none'
-                normalizationNumber.style.display = ''
-            } else {
-                normalizationPSetName.style.display = 'none'
-                normalizationPropertyName.style.display = 'none'
-                normalizationPropertyChoiceButton.style.display = 'none'
-                normalizationAttributeName.style.display = 'none'
-                normalizationNumber.style.display = 'none'
-            }
-        })
-        
-        normalizationThenByDropdown.addEventListener('change', (event) => {
-            if (!event.target) return
-            if ((event.target as any).value[0] == 'Property'){
-                normalizationThenByPSetName.style.display = ''
-                normalizationThenByPropertyName.style.display = ''
-                normalizationThenByPropertyChoiceButton.style.display = ''
-                normalizationThenByAttributeName.style.display = 'none'
-                normalizationThenByNumber.style.display = 'none'
-            } else if ((event.target as any).value[0] == 'Attribute'){
-                normalizationThenByPSetName.style.display = 'none'
-                normalizationThenByPropertyName.style.display = 'none'
-                normalizationThenByPropertyChoiceButton.style.display = 'none'
-                normalizationThenByAttributeName.style.display = ''
-                normalizationThenByNumber.style.display = 'none'
-            } else if ((event.target as any).value[0] == 'Number'){
-                normalizationThenByPSetName.style.display = 'none'
-                normalizationThenByPropertyName.style.display = 'none'
-                normalizationThenByPropertyChoiceButton.style.display = 'none'
-                normalizationThenByAttributeName.style.display = 'none'
-                normalizationThenByNumber.style.display = ''
-            } else {
-                normalizationThenByPSetName.style.display = 'none'
-                normalizationThenByPropertyName.style.display = 'none'
-                normalizationThenByPropertyChoiceButton.style.display = 'none'
-                normalizationThenByAttributeName.style.display = 'none'
-                normalizationThenByNumber.style.display = 'none'
-            }
-        })
+            choice.addEventListener('click', () => {
+                choice.label = choice.label === 'Instance' ? 'Type' : choice.label === 'Type' ? 'Quantity' : 'Instance'
+                syncFields()
+            })
+            dropdown.addEventListener('change', syncFields)
+            syncFields()
+            return syncFields
+        }
+        const syncNormalizationFields = [
+            bindNormalizationInputs(
+                normalizationDropdown, normalizationPSetName, normalizationPropertyName,
+                normalizationPropertyChoiceButton, normalizationAttributeName, normalizationNumber,
+            ),
+            bindNormalizationInputs(
+                normalizationThenByDropdown, normalizationThenByPSetName, normalizationThenByPropertyName,
+                normalizationThenByPropertyChoiceButton, normalizationThenByAttributeName, normalizationThenByNumber,
+            ),
+        ]
 
         const rangeInputMin = BUI.Component.create<BUI.NumberInput>(() => {
             return BUI.html`
                 <bim-number-input slider min='0' max='0.99' value='0' sensitivity='0.3' step='0.01' style='min-width:5rem; max-width:8.12rem;margin-left:0.75rem'/>
             `
         })
-        rangeInputMin.addEventListener('change', (event) => {
-            if (!event.target) return
-            const minValue = (event.target as any).value
+        rangeInputMin.addEventListener('change', () => {
+            const minValue = rangeInputMin.value
             if (rangeInputMax.value < minValue) {
                 rangeInputMax.value = minValue + 0.01
             }
@@ -2881,9 +2842,8 @@ export function MainViewer () {
                 <bim-number-input slider min='0.01' max='1' value='1' sensitivity='0.3' step='0.01' style='min-width:5rem; max-width:8.12rem;margin-left:0.75rem'/>
             `
         })
-        rangeInputMax.addEventListener('change', (event) => {
-            if (!event.target) return
-            const maxValue = (event.target as any).value
+        rangeInputMax.addEventListener('change', () => {
+            const maxValue = rangeInputMax.value
             if (rangeInputMin.value > maxValue) {
                 rangeInputMin.value = maxValue - 0.01
             }
@@ -2952,6 +2912,18 @@ export function MainViewer () {
                 </bim-text-input>
             `
         })
+        const costItemFilter = BUI.Component.create<HTMLDivElement>(() => BUI.html`
+            <div class="cost-analysis-controls cost-item-filter">
+                <div><div>${limitToCostItemName}</div></div>
+            </div>
+        `)
+        resourcesDropdown.addEventListener('change', () => {
+            const resource = resourcesDropdown.value[0] ?? IfcFileLabel_TotalCost
+            const total = resource === IfcFileLabel_TotalCost
+            costItemFilter.inert = !total
+            if (!total) limitToCostItemName.value = ''
+            normalizationFormulaCostLabel.label = total ? resource : resource + ' COST'
+        })
         const ifcClassesDiv = BUI.Component.create<HTMLDivElement>(() => {
             return BUI.html`
                 <div class="cost-analysis-controls">
@@ -2967,45 +2939,93 @@ export function MainViewer () {
                 </div>
             `
         })
+        const setRangeMode = (mode: CostSettings['range']['mode']) => {
+            const cost = mode === 'Cost'
+            rangeCost.label = mode
+            rangeCost.icon = cost ? 'mynaui:dollar-square' : 'ant-design:field-binary-outlined'
+            rangeInputMax.max = cost ? 1000000 : 1
+            rangeInputMin.max = cost ? 999999 : 0.99
+            rangeInputMax.min = cost ? 1 : 0.01
+            for (const input of [rangeInputMin, rangeInputMax]) {
+                input.step = cost ? 10 : 0.01
+                input.suffix = cost ? '$' : ''
+                input.sensitivity = cost ? 100 : 0.3
+            }
+            rangeInputMax.value = rangeInputMax.max
+        }
         const rangeCost = BUI.Component.create<BUI.Button>(() => {
             return BUI.html`
-                <bim-button 
-                    @click=${(e:Event) => {
-                        if ((e.target as BUI.Button).label=='Percentile'){
-                            (e.target as BUI.Button).label = 'Cost';
-                            (e.target as BUI.Button).icon = 'mynaui:dollar-square'
-                            rangeInputMax.max = 1000000
-                            rangeInputMin.max = 999999
-                            rangeInputMax.min = 1
-                            rangeInputMax.value = 1000000
-                            rangeInputMax.step = 10
-                            rangeInputMin.step = 10
-                            rangeInputMax.suffix = '$'
-                            rangeInputMin.suffix = '$'
-                            rangeInputMax.sensitivity = 100
-                            rangeInputMin.sensitivity = 100
-                        } else {
-                            (e.target as BUI.Button).label = 'Percentile';
-                            (e.target as BUI.Button).icon = 'ant-design:field-binary-outlined'
-                            rangeInputMax.max = 1
-                            rangeInputMin.max = 0.99
-                            rangeInputMax.min = 0.01
-                            rangeInputMax.value = 1
-                            rangeInputMax.step = 0.01
-                            rangeInputMin.step = 0.01
-                            rangeInputMax.suffix = ''
-                            rangeInputMin.suffix = ''
-                            rangeInputMax.sensitivity = 0.3
-                            rangeInputMin.sensitivity = 0.3
-                        }
-                    }} 
-                    label='Percentile'
-                    tooltip-text='Click to filter elements using range between 0 and 1 or the cost itself'
+                <bim-button
+                    @click=${() => setRangeMode(rangeCost.label === 'Relative' ? 'Cost' : 'Relative')}
+                    label='Relative'
+                    tooltip-text='Switch between Relative (0 = minimum, 1 = maximum) and Cost (actual amounts).'
                     icon='ant-design:field-binary-outlined'
                 >
                 </bim-button>
             `
         })
+
+        const readCostSettings = (): CostSettings => ({
+            resource: resourcesDropdown.value[0] ?? IfcFileLabel_TotalCost,
+            palette: colorScaleDropdown.value[0] ?? 'gnylrd',
+            classes: [...categoriesDropdown.value],
+            exclude: includeExcludeIfcClasses.label === 'Exclude',
+            names: limitToCostItemName.value ?? '',
+            normalize: normalizationParametersCheckbox.checked,
+            parameters: [
+                readNormalizationParameter(normalizationDropdown.value[0] ?? 'None'),
+                readNormalizationParameter(normalizationThenByDropdown.value[0] ?? 'None', true),
+            ],
+            slots: [normalizationFormula_ParameterOne.label === 'NP2' ? 1 : 0, normalizationFormula_ParameterTwo.label === 'NP2' ? 1 : 0],
+            operators: [
+                normalizationFormula_OperatorOne.icon === 'mdi:divide' ? 'Divide' : 'Multiply',
+                normalizationFormula_OperatorTwo.icon === 'mdi:divide' ? 'Divide' : 'Multiply',
+            ],
+            removeNulls: removeNullValues.checked,
+            range: {
+                min: rangeInputMin.value, max: rangeInputMax.value,
+                interval: rangeInterval.label === 'Outside' ? 'Outside' : 'Inside',
+                mode: rangeCost.label === 'Cost' ? 'Cost' : 'Relative',
+            },
+        })
+
+        const applyCostSettings = (settings: CostSettings, limited: boolean) => {
+            const { parameters, operators, slots, range, exclude } = settings
+            resourcesDropdown.value = [settings.resource]
+            colorScaleDropdown.value = [settings.palette]
+            categoriesDropdown.value = settings.classes
+            includeExcludeIfcClasses.label = exclude ? 'Exclude' : 'Include'
+            includeExcludeIfcClasses.icon = exclude ? 'charm:cross' : 'uil:check'
+            limitToSelection.checked = ifcClassesDiv.inert = limited
+            limitToCostItemName.value = settings.names
+            removeNullValues.checked = settings.removeNulls
+            normalizationParametersCheckbox.checked = settings.normalize
+            normalizationDiv.inert = !settings.normalize
+            parameters.forEach((parameter, index) => {
+                const dropdown = index ? normalizationThenByDropdown : normalizationDropdown
+                const number = index ? normalizationThenByNumber : normalizationNumber
+                const attribute = index ? normalizationThenByAttributeName : normalizationAttributeName
+                const property = index ? normalizationThenByPropertyName : normalizationPropertyName
+                const set = index ? normalizationThenByPSetName : normalizationPSetName
+                const choice = index ? normalizationThenByPropertyChoiceButton : normalizationPropertyChoiceButton
+                dropdown.value = [parameter.kind]
+                number.value = parameter.kind === 'Number' ? String(parameter.value ?? '') : ''
+                attribute.value = parameter.kind === 'Attribute' ? parameter.name : ''
+                property.value = parameter.kind === 'Property' ? parameter.name : ''
+                set.value = parameter.kind === 'Property' ? parameter.setName : ''
+                choice.label = parameter.kind === 'Property' ? parameter.source : 'Instance'
+                syncNormalizationFields[index]()
+                const button = index ? normalizationFormula_ParameterTwo : normalizationFormula_ParameterOne
+                const operator = index ? normalizationFormula_OperatorTwo : normalizationFormula_OperatorOne
+                button.label = slots[index] ? 'NP2' : 'NP1'
+                operator.icon = operators[index] === 'Divide' ? 'mdi:divide' : 'mdi:multiply'
+            })
+            setRangeMode(range.mode)
+            rangeInputMin.value = range.min
+            rangeInputMax.value = range.max
+            rangeInterval.label = range.interval
+            rangeInterval.icon = range.interval === 'Inside' ? 'iconoir:arrow-separate' : 'iconoir:arrow-union'
+        }
 
         const colorResourcesPanelSection = BUI.Component.create<BUI.PanelSection>(() => {
             return BUI.html`
@@ -3016,7 +3036,7 @@ export function MainViewer () {
                     ${resourcesDropdown}
                     ${limitToSelection}
                     <div class="cost-analysis-control-group">
-                        ${limitToCostItemName}
+                        ${costItemFilter}
                         ${ifcClassesDiv}
                     </div>
                     <div class="cost-analysis-control-group">
@@ -3059,11 +3079,17 @@ export function MainViewer () {
         // #endregion
 
         //append components in panels
-        panelLeft.appendChild(modelsListPanelSection)
-        panelLeft.appendChild(selectElementByGuidPanelSection)
-        panelLeft.appendChild(spatialTreePanelSection)
-        panelLeft.appendChild(propertiesPanelSection)
+        const initiallyCollapsed = [modelsListPanelSection, selectElementByGuidPanelSection, spatialTreePanelSection, propertiesPanelSection]
+        for (const section of initiallyCollapsed) {
+            panelLeft.appendChild(section)
+            // BUI normally removes flex after a collapse click. Initial collapse has no click.
+            void section.updateComplete.then(() => {
+                if (section.collapsed) section.shadowRoot?.querySelector<HTMLElement>('.components')?.style.removeProperty('flex')
+            })
+        }
         panelLeft.appendChild(colorResourcesPanelSection)
+        const historyPanel = createCostHistoryPanel(history, entry => runAnalysis(false, entry), resources, importedCategories, lifecycle)
+        panelLeft.appendChild(historyPanel.panel)
 
         //advanced costs functions and components
         const onOpenElementXCostPanel = async ({
@@ -3142,16 +3168,21 @@ export function MainViewer () {
                     entries.push(row)
                     modelCosts.set(row.ItemId, entries)
                 } else {
-                    const { ComponentsCostValues, CostItemId, ...values } = row
                     const rowKey = rows.length
-                    priceComponentsByRow.set(rowKey, ComponentsCostValues)
+                    priceComponentsByRow.set(rowKey, row.ComponentsCostValues)
                     rows.push({ data: {
-                        ...values, RowKey: rowKey,
-                        Cost: values.Cost ?? 'nd',
+                        ...elementColumns(row),
+                        RowKey: rowKey,
+                        CostItemName: row.CostItemName,
+                        CostItemDescription: row.CostItemDescription,
+                        CostItemUnitCurrency: row.CostItemUnitCurrency,
+                        Currency: row.Currency,
+                        QuantityUnit: row.QuantityUnit,
+                        Cost: row.Cost ?? 'nd',
                         CostRange: getColorRangeKeyByColorValue(modelTo_localIdToColor_map?.[row.Model]?.[row.ItemId] ?? '') ?? 'nd',
-                        NormalizedCost: values.NormalizedCost ?? 'nd',
-                        Quantity: values.Quantity ?? 'nd',
-                        CostItemUnitCost: values.CostItemUnitCost ?? 'nd',
+                        NormalizedCost: row.NormalizedCost ?? 'nd',
+                        Quantity: row.Quantity ?? 'nd',
+                        CostItemUnitCost: row.CostItemUnitCost ?? 'nd',
                     } })
                 }
             }
@@ -3327,12 +3358,25 @@ export function MainViewer () {
             
             dynamicCostTable.groupedBy = ['ElementName']
             dynamicCostTable.columns = ['ElementName']
-            normalization ? 
-                dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
-                dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
-            normalization ? 
-                dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value.length > 0 ? currentVisibleColumnsDropdown.value : ['CostItemName','CostItemDescription','Cost','Quantity','CostItemUnitCost','NormalizedCost'] :
-                dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value.length > 0 ? currentVisibleColumnsDropdown.value : ['CostItemName','CostItemDescription','Cost','Quantity','CostItemUnitCost']
+            const setCostColumns = (groupByCostItem: boolean) => {
+                const hidden: (keyof DynamicCostTableData)[] = groupByCostItem
+                    ? ['CostItemDescription', 'CostItemUnitCost', 'CostItemName']
+                    : ['ElementName', 'ElementIfcClass']
+                if (!normalization) hidden.push('NormalizedCost')
+                dynamicCostTable.hiddenColumns = [
+                    'CostItemUnitCurrency', 'QuantityUnit', 'RowKey', 'Model', 'ItemId', 'GlobalId',
+                    'Currency', 'CostRange', ...hidden,
+                ]
+                const dropdown = groupByCostItem
+                    ? (normalization ? visibleColumnsDropdown_CostItemGroup_withNormalization : visibleColumnsDropdown_CostItemGroup)
+                    : (normalization ? visibleColumnsDropdown_classicGroups_withNormalization : visibleColumnsDropdown_classicGroups)
+                setVisibleColumnsDropdown(dropdown)
+            }
+            setCostColumns(false)
+            const defaultColumns: (keyof DynamicCostTableData)[] = ['CostItemName', 'CostItemDescription', 'Cost', 'Quantity', 'CostItemUnitCost']
+            if (normalization) defaultColumns.push('NormalizedCost')
+            dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value.length > 0
+                ? currentVisibleColumnsDropdown.value : defaultColumns
 
             const showTotalChart = (group: TotalChartGroup) => {
                 activeChart = group
@@ -3376,10 +3420,7 @@ export function MainViewer () {
                                 currentSortbyTotalCostDropdown.value = []
                                 dynamicCostTable.groupedBy = ['ElementIfcClass','ElementName']
                                 dynamicCostTable.columns = ['ElementIfcClass','ElementName']
-                                normalization ?
-                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementIfcClass','Currency','ElementName','CostRange'] :
-                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementIfcClass','Currency','ElementName','NormalizedCost','CostRange']
-                                normalization ? setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups_withNormalization) : setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups)
+                                setCostColumns(false)
                                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value
                             }} id="groupby_ifcclass" label="IFC Class" style="max-width:fit-content"></bim-button>
                             <bim-button @click=${({target}:{target:BUI.Button}) => {
@@ -3394,10 +3435,7 @@ export function MainViewer () {
                                 currentSortbyTotalCostDropdown.value = []
                                 dynamicCostTable.groupedBy = ['ElementName']
                                 dynamicCostTable.columns = ['ElementName']
-                                normalization ? 
-                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
-                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
-                                normalization ? setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups_withNormalization) : setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups)
+                                setCostColumns(false)
                                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value
                             }} id="groupby_elementName" label="Element" style="max-width:fit-content; background-color:var(--background-200)"></bim-button>
                             <bim-button @click=${({target}:{target:BUI.Button}) => {
@@ -3412,10 +3450,7 @@ export function MainViewer () {
                                 currentSortbyTotalCostDropdown.value = []
                                 dynamicCostTable.groupedBy = ['ElementObjectType','ElementName']
                                 dynamicCostTable.columns = ['ElementName']
-                                normalization ? 
-                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
-                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
-                                normalization ? setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups_withNormalization) : setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups)
+                                setCostColumns(false)
                                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value
                             }} id="groupby_elementObjectType" label="ElementObjectType" style="max-width:fit-content"></bim-button>
                             <bim-button @click=${({target}:{target:BUI.Button}) => {
@@ -3430,10 +3465,7 @@ export function MainViewer () {
                                 currentSortbyTotalCostDropdown.value = []
                                 dynamicCostTable.groupedBy = ['CostRange','ElementName']
                                 dynamicCostTable.columns = ['ElementName']
-                                normalization ? 
-                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange'] :
-                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','ElementName','ElementIfcClass','Currency','CostRange','NormalizedCost']
-                                normalization ? setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups_withNormalization) : setVisibleColumnsDropdown(visibleColumnsDropdown_classicGroups)
+                                setCostColumns(false)
                                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value
                             }} id="groupby_costrange" ?disabled=${!modelTo_localIdToColor_map} tooltip-text="Enabled only for cost analysis coloured panel" label="Cost Range" style="max-width:fit-content; z-index:100"></bim-button>
                             <bim-button @click=${({target}:{target:BUI.Button}) => {
@@ -3448,10 +3480,7 @@ export function MainViewer () {
                                 currentSortbyTotalCostDropdown.value = []
                                 dynamicCostTable.groupedBy = ['CostItemName']
                                 dynamicCostTable.columns = ['CostItemName']
-                                normalization ?
-                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','CostItemDescription','CostItemUnitCost','CostItemName','Currency','CostRange'] :
-                                    dynamicCostTable.hiddenColumns = ['CostItemUnitCurrency','QuantityUnit','RowKey','Model','ItemId','GlobalId','CostItemDescription','CostItemUnitCost','CostItemName','Currency','NormalizedCost','CostRange']
-                                normalization ? setVisibleColumnsDropdown(visibleColumnsDropdown_CostItemGroup_withNormalization) : setVisibleColumnsDropdown(visibleColumnsDropdown_CostItemGroup)
+                                setCostColumns(true)
                                 dynamicCostTable.visibleColumns = currentVisibleColumnsDropdown.value.length > 0 ?
                                     currentVisibleColumnsDropdown.value :
                                     normalization ?
@@ -3486,7 +3515,7 @@ export function MainViewer () {
                                 tooltip-text="Filter by the selected elements, then clear the selection. Click with no selection to reset the filter.">
                             </bim-button>
                             <bim-text-input placeholder="Search... (e.g.: value1,value2 || ColumnName1?value1,value2&ColumnName2?value3,value4)" @input=${selectionFilter.onSearch} debounce="300"></bim-text-input>
-                            <bim-button @click=${() => {onClearPanel(panelDown),onClearPanel(panelRight)}} tooltip-title='Clear Panel' icon='carbon:clean' style="max-width:fit-content; z-index:100"></bim-button>
+                            <bim-button @click=${() => {onClearPanel(panelDown); onClearPanel(panelRight)}} tooltip-title='Clear Panel' icon='carbon:clean' style="max-width:fit-content; z-index:100"></bim-button>
                             <bim-button tooltip-text="Click on item's name to add it to the selection" icon='majesticons:lightbulb-shine' style="max-width:fit-content; z-index:100; background:none; background-color:transparent !important"></bim-button>
                         </div>
                     </div>
@@ -3518,8 +3547,11 @@ export function MainViewer () {
 
             panelDown.innerHTML=''
 
-            hasCostItemsCheck ? panelDown.appendChild(elementXCostPanelControls) : null
-            hasCostItemsCheck ? panelDown.appendChild(elementXCostPanel) : panelDown.appendChild(noCostItemsLabel)
+            if (hasCostItemsCheck) {
+                panelDown.append(elementXCostPanelControls, elementXCostPanel)
+            } else {
+                panelDown.appendChild(noCostItemsLabel)
+            }
             panelLayout.show('down')
 
             const endTime_6 = performance.now(); // End timer
@@ -3851,6 +3883,7 @@ export function MainViewer () {
             },
         )
         container.appendChild(panelLayout.element)
+        lifecycle.addEventListener('abort', () => panelLayout.element.remove(), { once: true })
         // #endregion
         
         //stats board
@@ -3863,17 +3896,52 @@ export function MainViewer () {
             world.renderer.onAfterUpdate.add(() => stats.end())
             lifecycle.addEventListener('abort', () => stats.dom.remove(), { once: true })
         }
+        onStatus('ready')
     }
 
-    //#region FINAL PART
-    React.useEffect(() => {
-        const lifecycle = new AbortController()
-        void setViewer(lifecycle.signal)
-        return () => {
+    const lifecycle = new AbortController()
+    window.addEventListener('beforeunload', event => {
+        if (!hasWork()) return
+        event.preventDefault()
+        event.returnValue = true
+    }, { signal: lifecycle.signal })
+
+    void setViewer(lifecycle.signal).catch(error => {
+        if (lifecycle.signal.aborted) return
+        console.error('Viewer initialization failed', error)
+        onStatus('failed')
+    })
+    return {
+        hasWork,
+        dispose() {
             lifecycle.abort()
             components.dispose()
+        },
+    }
+}
+
+export function MainViewer({ onStatus }: ViewerProps) {
+    const viewport = React.useRef<BUI.Viewport>(null)
+    const session = React.useRef<ReturnType<typeof setupViewer> | null>(null)
+    const blocker = useBlocker(React.useCallback<BlockerFunction>(({ currentLocation, nextLocation }) =>
+        currentLocation.pathname !== nextLocation.pathname && !!session.current?.hasWork(), []))
+
+    React.useEffect(() => {
+        if (blocker.state !== 'blocked') return
+        const leave = window.confirm('Leave the viewer? Loaded models and analysis history will be cleared. To keep your analysis configurations, cancel and export the history first.')
+        if (leave) blocker.proceed()
+        else blocker.reset()
+    }, [blocker])
+
+    React.useEffect(() => {
+        if (!viewport.current) return
+        const viewer = setupViewer(viewport.current, onStatus)
+        session.current = viewer
+        return () => {
+            session.current = null
+            viewer.dispose()
         }
-    }, [])
+    }, [onStatus])
 
     return(
         <>
@@ -3889,10 +3957,10 @@ export function MainViewer () {
             }}>
             </div>
             <bim-viewport
+                ref={viewport}
                 id="main-viewer"
                 className="viewer"
             />
         </>
     )
-    //#endregion
 }
