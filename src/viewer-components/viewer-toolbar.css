@@ -1,0 +1,161 @@
+.viewer-toolbar-slot {
+    display: flex;
+    justify-content: center;
+    min-width: 0;
+    margin: 5px;
+    z-index: 50;
+}
+
+.viewer-toolbar-slot > bim-toolbar {
+    min-width: 0;
+    max-width: 100%;
+    pointer-events: auto;
+    background: rgb(0 0 0 / 50%);
+}
+
+.toolbar-sections {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    width: max-content;
+}
+
+.toolbar-sections > bim-toolbar-section {
+    flex: none;
+}
+
+.toolbar-sections > bim-toolbar-section:not(:last-child) {
+    border-right: 1px solid var(--bim-ui_bg-contrast-20);
+}
+
+.toolbar-sections .toolbar-trigger,
+.toolbar-sections .compact .toolbar-actions {
+    display: none;
+}
+
+.toolbar-sections .toolbar-actions {
+    display: flex;
+    gap: .25rem;
+    position: relative;
+}
+
+.toolbar-sections > .compact {
+    position: relative;
+}
+
+.toolbar-sections .compact .toolbar-actions.gathering {
+    display: flex;
+    position: absolute;
+    inset: .5rem auto auto 50%;
+    translate: -50% 0;
+    width: max-content;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    pointer-events: none;
+}
+
+.toolbar-sections .compact .toolbar-trigger {
+    display: block;
+    padding-right: .55rem;
+    pointer-events: auto;
+}
+
+.toolbar-trigger::after {
+    content: "";
+    position: absolute;
+    top: 40%;
+    right: .15rem;
+    width: .26rem;
+    height: .26rem;
+    border: solid var(--bim-ui_bg-contrast-100);
+    border-width: 0 1px 1px 0;
+    transform: rotate(45deg);
+    pointer-events: none;
+}
+
+.toolbar-trigger[aria-expanded="true"] {
+    background: var(--bim-ui_main-base);
+}
+
+.toolbar-sections .compact .toolbar-actions:popover-open {
+    display: flex;
+}
+
+.toolbar-sections .compact .toolbar-actions.animated {
+    flex-direction: column;
+    position: fixed;
+    inset: var(--menu-top) auto auto var(--menu-left);
+    max-height: calc(100vh - var(--menu-top) - 5px);
+    margin: 0;
+    padding: .5rem;
+    box-sizing: border-box;
+    border: 1px solid var(--bim-ui_bg-contrast-20);
+    border-radius: var(--bim-ui_size-2xs);
+    background: rgb(18 20 24 / 94%);
+    box-shadow: 0 6px 16px rgb(0 0 0 / 25%);
+    pointer-events: auto;
+    translate: -50% 0;
+    overflow: visible;
+}
+
+.toolbar-actions > bim-button {
+    flex: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .compact .toolbar-actions.animated {
+        transform-origin: top;
+        transition: opacity .16s, transform .16s ease-out,
+            display .16s allow-discrete, overlay .16s allow-discrete;
+    }
+
+    .compact .toolbar-actions.animated:not(:popover-open) {
+        opacity: 0;
+        transform: scaleY(.85);
+        pointer-events: none;
+    }
+
+    @starting-style {
+        .compact .toolbar-actions:popover-open {
+            opacity: 0;
+            transform: scaleY(.85);
+        }
+    }
+}
+
+/* Match the scrollbar inside the BIM panel's shadow root. */
+.viewer-toolbar-slot > bim-toolbar.scrollable {
+    overflow-x: auto;
+}
+
+.toolbar-sections .compact .toolbar-actions.scrollable:popover-open {
+    overflow-y: auto;
+}
+
+.viewer-toolbar-slot .scrollable {
+    --thumb: var(--bim-scrollbar--c, color-mix(in lab, var(--bim-ui_main-base), white 15%));
+    --track: var(--bim-scrollbar--bgc, var(--bim-ui_bg-base));
+}
+
+.viewer-toolbar-slot .scrollable::-webkit-scrollbar {
+    height: .4rem;
+    width: .4rem;
+}
+
+.viewer-toolbar-slot .scrollable::-webkit-scrollbar-thumb {
+    border-radius: .25rem;
+    background-color: var(--thumb);
+}
+
+.viewer-toolbar-slot .scrollable::-webkit-scrollbar-track {
+    background-color: var(--track);
+}
+
+@supports not selector(::-webkit-scrollbar) {
+    .viewer-toolbar-slot .scrollable {
+        scrollbar-width: thin;
+        scrollbar-color: var(--thumb) var(--track);
+    }
+}

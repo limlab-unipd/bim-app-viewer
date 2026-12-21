@@ -1,6 +1,7 @@
 import * as React from 'react'
 import { useBlocker, type BlockerFunction } from 'react-router-dom'
 import type { ViewerState } from './ViewerStatus'
+import { ViewerTour, type TourTargets } from './ViewerTour'
 import * as OBC from '@thatopen/components'
 import * as BUI from '@thatopen/ui'
 import * as FRAGS from '@thatopen/fragments'
@@ -15,6 +16,7 @@ import { collectCostGroups, costElementKey, createCostSubtotal, finiteCost, firs
 import Stats from 'stats.js'
 import { addOverlay } from '../custom-components/addOverlay'
 import { createViewerPanelLayout } from './viewer-panel-layout'
+import { setupViewerToolbar } from './viewer-toolbar'
 import type { ViewerPanel } from './viewer-panel-layout'
 import { createTableSearch } from './table-search'
 import { waitForCostResultPaint, type ResultTable } from './cost-result-paint'
@@ -63,7 +65,7 @@ function elementColumns(row: ElementCostIdentity) {
 
 type ViewerProps = { onStatus: (state: ViewerState) => void }
 
-function setupViewer(container: BUI.Viewport, onStatus: ViewerProps['onStatus']) {
+function setupViewer(container: BUI.Viewport, onStatus: ViewerProps['onStatus'], onTourReady: (targets: TourTargets) => void) {
     const components = new OBC.Components()
     const fragments = components.get(OBC.FragmentsManager)
     const history = new CostHistory()
@@ -3640,7 +3642,8 @@ function setupViewer(container: BUI.Viewport, onStatus: ViewerProps['onStatus'])
         //TOOLBAR COMPONENT
         const toolbar = BUI.Component.create<BUI.Toolbar>(() => {
             return BUI.html`
-            <bim-toolbar style="justify-self:center; align-content:center; background: rgba(0,0,0,0.5); z-index:50" class="blur-background-container">
+            <bim-toolbar class="blur-background-container">
+              <div class="toolbar-sections">
                 <bim-toolbar-section id="test-section" label="TEST" style="display:${devElementsVisibility}">
                     <bim-button
                         label='Volume'
@@ -3682,8 +3685,15 @@ function setupViewer(container: BUI.Viewport, onStatus: ViewerProps['onStatus'])
                             await world.camera.controls.setLookAt(30,30,30,0,0,0)
                         }}
                     ></bim-button>
+                    <bim-button
+                        class="viewer-tour-help"
+                        icon="bi:question-circle"
+                        tooltip-title="Viewer tutorial"
+                        aria-label="Open viewer tutorial"
+                        aria-haspopup="dialog"
+                    ></bim-button>
                 </bim-toolbar-section>
-                <bim-toolbar-section label="Samples">
+                <bim-toolbar-section label="Samples" data-tour="samples">
                     <bim-dropdown placeholder="Load..." style="align-items: flex-start;">
                         <bim-option
                             style="padding:0 10px 0 10px"
@@ -3749,7 +3759,7 @@ function setupViewer(container: BUI.Viewport, onStatus: ViewerProps['onStatus'])
                         }}
                     ></bim-button>
                 </bim-toolbar-section>
-                <bim-toolbar-section label="Panels">
+                <bim-toolbar-section label="Panels" data-tour="panels">
                     <bim-button
                         id="left"
                         icon="mynaui:panel-left-open"
@@ -3843,7 +3853,7 @@ function setupViewer(container: BUI.Viewport, onStatus: ViewerProps['onStatus'])
                         }}
                     ></bim-button>
                 </bim-toolbar-section>
-                <bim-toolbar-section label="5D">
+                <bim-toolbar-section label="5D" data-tour="costs">
                     <bim-button
                         id='elementXCostButton'
                         tooltip-title="Show COSTS PANEL of selection"
@@ -3864,13 +3874,14 @@ function setupViewer(container: BUI.Viewport, onStatus: ViewerProps['onStatus'])
                         }}
                     ></bim-button>
                 </bim-toolbar-section>
+              </div>
             </bim-toolbar>
             `;
         })
 
         const panelLayout = createViewerPanelLayout(
             { left: panelLeft, right: panelRight, down: panelDown, world: panelWorldSettings },
-            toolbar,
+            setupViewerToolbar(toolbar, lifecycle),
             isOpen => {
                 const icons = { left: 'left', right: 'right', down: 'bottom' }
                 for (const [id, side] of Object.entries(icons)) {
@@ -3879,6 +3890,7 @@ function setupViewer(container: BUI.Viewport, onStatus: ViewerProps['onStatus'])
                     const shown = isOpen(id as ViewerPanel)
                     button.icon = 'mynaui:panel-' + side + (shown ? '-close' : '-open')
                     button.tooltipTitle = (shown ? 'Close ' : 'Open ') + side + ' panel'
+                    button.setAttribute('aria-label', button.tooltipTitle)
                 }
             },
         )
@@ -3897,6 +3909,10 @@ function setupViewer(container: BUI.Viewport, onStatus: ViewerProps['onStatus'])
             lifecycle.addEventListener('abort', () => stats.dom.remove(), { once: true })
         }
         onStatus('ready')
+        onTourReady({
+            toolbar, panelLeft, analysis: colorResourcesPanelSection,
+            history: historyPanel.panel, previewLeft: panelLayout.previewLeft,
+        })
     }
 
     const lifecycle = new AbortController()
@@ -3922,6 +3938,7 @@ function setupViewer(container: BUI.Viewport, onStatus: ViewerProps['onStatus'])
 
 export function MainViewer({ onStatus }: ViewerProps) {
     const viewport = React.useRef<BUI.Viewport>(null)
+    const [tour, setTour] = React.useState<TourTargets>()
     const session = React.useRef<ReturnType<typeof setupViewer> | null>(null)
     const blocker = useBlocker(React.useCallback<BlockerFunction>(({ currentLocation, nextLocation }) =>
         currentLocation.pathname !== nextLocation.pathname && !!session.current?.hasWork(), []))
@@ -3935,7 +3952,7 @@ export function MainViewer({ onStatus }: ViewerProps) {
 
     React.useEffect(() => {
         if (!viewport.current) return
-        const viewer = setupViewer(viewport.current, onStatus)
+        const viewer = setupViewer(viewport.current, onStatus, setTour)
         session.current = viewer
         return () => {
             session.current = null
@@ -3961,6 +3978,7 @@ export function MainViewer({ onStatus }: ViewerProps) {
                 id="main-viewer"
                 className="viewer"
             />
+            {tour && <ViewerTour targets={tour} />}
         </>
     )
 }

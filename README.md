@@ -1,12 +1,17 @@
 # BIM App Viewer
 
-**Version 1.3.0** · [Open the Costs Viewer](https://bim-app-viewer.vercel.app) · [Watch the video tutorial](https://www.youtube.com/watch?v=H27Z64oZJkk)
+**Version 1.3.1** · [Open the Costs Viewer](https://bim-app-viewer.vercel.app) · [Watch the video tutorial](https://www.youtube.com/watch?v=H27Z64oZJkk)
 
 BIM App Viewer is a browser-based research prototype for inspecting and comparing costs embedded in IFC models. Select an element to trace its cost items, explore the resources behind a unit price, or map costs across a building using linked 3D views, tables, and charts.
 
 The viewer supports downstream analysis of existing estimates. Use the [companion IFC integration workflow](https://github.com/limlab-unipd/5D-data_IFC-integration) to prepare a cost-enriched model from estimating data.
 
 ![BIM App Viewer showing doors and windows color-coded by cost, results grouped by cost range, and a unit price breakdown](public/PNG/readme_image.png)
+
+## What's new in 1.3.1
+
+- **Viewer tutorial** opens on your first visit. Four steps show you how to open panels, load a sample model, inspect costs in **5D**, and use **Cost Analysis** and its history. Select **?** in **Scene** to replay it at any time.
+- **Adaptive toolbar** groups the buttons in **Visibility**, **Scene**, and **Panels**, in that order, as space gets tighter. Hover over a group or tap it to see its commands. The buttons slide back into place as more space becomes available.
 
 ## What's new in 1.3.0
 

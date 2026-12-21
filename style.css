@@ -275,8 +275,7 @@ body {
     pointer-events: none;
 }
 
-.viewer-panel-layout > bim-panel,
-.viewer-panel-layout > bim-toolbar {
+.viewer-panel-layout > bim-panel {
     min-width: 0;
     min-height: 0;
     margin: 5px;

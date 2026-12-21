@@ -133,6 +133,19 @@ export function createViewerPanelLayout(
     updateVisibility()
     return {
         element,
+        previewLeft() {
+            const wasOpen = open.has('left')
+            const wasSettings = settingsOpen
+            if (isOpen('left')) return () => {}
+            changeVisibility(() => {
+                settingsOpen = false
+                open.add('left')
+            })
+            return () => changeVisibility(() => {
+                if (!wasOpen) open.delete('left')
+                settingsOpen = wasSettings
+            })
+        },
         show(panel: SidePanel) {
             if (isOpen(panel)) return
             changeVisibility(() => {
